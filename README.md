@@ -1,8 +1,8 @@
 # Atomberg Control
 
-Desktop and command-line controller for Atomberg smart home devices, built with Python and PyQt6 against the [Atomberg Home Public API v2](https://developer.atomberg-iot.com).
+Desktop and command-line controller for Atomberg smart fans, built with Python and PyQt6 against the [Atomberg Home Public API v2](https://developer.atomberg-iot.com).
 
-The application combines cloud device discovery, state inspection, analytics, and remote control with low-latency local UDP control and live state synchronization for fans on the same LAN.
+The application combines cloud fan discovery, state inspection, analytics, and remote control with low-latency local UDP control and live state synchronization on the same LAN.
 
 ---
 
@@ -10,21 +10,22 @@ The application combines cloud device discovery, state inspection, analytics, an
 
 - **Atomberg v2 API Integration**: Full support for `https://api.developer.atomberg-iot.com/v2`, with automatic URL normalization for legacy `/v1` or bare host configurations.
 - **Quota-Efficient Token Caching**: Caches the 24-hour JWT access token locally (`~/.cache/atomberg_control/` with `0600` permissions) using its `exp` claim and automatically refreshes on expiry or HTTP `401`.
-- **Multi-Device Support**: Reads `device_type` and `supported_commands` dynamically to support smart fans, water purifiers, and smart locks.
+- **Dynamic Command Support**: Reads each fan's `supported_commands` metadata to expose series-specific controls (such as brightness, light colour temperature, reverse mode, and buzzer) alongside standard controls.
 - **Responsive Desktop GUI**: Single-window sidebar and live control workspace with search filtering, non-blocking background workers, inline error reporting, and one-click controls.
 - **Hybrid LAN + Cloud Routing**: Routes fan commands over local UDP (port `5600`) when a LAN beacon is detected, falling back to Cloud `POST /send_command` when off-LAN or when Cloud mode is selected.
 - **Live UDP State Sync**: Listens on UDP port `5625` for fan discovery beacons and hex-encoded state broadcasts to keep the UI synchronized without spending API quota.
-- **Scriptable CLI**: Complete command-line interface for automation and terminal control, including relative speed adjustments, analytics, and smart lock guest PIN generation.
+- **Scriptable CLI**: Complete command-line interface for automation and terminal control, including absolute and relative speed changes and energy/runtime analytics.
 
 ---
 
-## Supported Devices
+## Supported Fan Controls
 
-| Device Type | Capabilities in GUI & CLI | Transport |
+| Category | Commands | Notes |
 | --- | --- | --- |
-| **Smart Fans** (`fan`) | Power, speed (`1`–`6`), relative speed (`speedDelta`: `-5..-1`, `+1..+5`), sleep mode, LED light, timer (`Off`, `1h`, `2h`, `3h`, `6h`), plus brightness (`10`–`100%`), colour temperature (`warm`, `cool`, `daylight`), reverse mode, and buzzer where supported | Auto (LAN UDP or Cloud API) |
-| **Water Purifiers** (`water_purifier`) | Purification mode, fallback mode, TDS threshold (`100`–`300` ppm), idle sleep, inlet/tank TDS telemetry, choking & system fault diagnostics, water-saved & UV analytics | Cloud API |
-| **Smart Locks** (`lock`) | Read-only battery, unlock count, firmware, settings inspection, and temporary guest PIN generation (`G1` and `smart_lock_black`) | Cloud API |
+| **Base Controls** | `power`, `speed` (`1`–`6`), `speedDelta` (`-5..-1`, `+1..+5`), `sleep`, `led`, `timer` (`0`–`4`) | Supported across Atomberg smart fan series |
+| **Lighting** | `brightness` (`10`–`100%`), `light_mode` (`warm`, `cool`, `daylight`) | Shown automatically when listed in `supported_commands` |
+| **Extras** | `rev_mode`, `buzzer_status` | Shown automatically when listed in `supported_commands` |
+| **Analytics** | `power_consumption` (kWh), `runtime` (hours) | Loaded on demand via `GET /get_device_analytics` |
 
 ---
 
@@ -100,14 +101,13 @@ python main.py gui
 
 ### Interface Overview
 
-- **Sidebar**: Displays all account devices with real-time search filtering, online/offline indicators, `LAN` discovery badges, and current state summaries. Switching between devices uses the cached `device_id=all` state snapshot without consuming extra API quota.
-- **Hero Header**: Shows device metadata, online status, active transport route (`LAN · <ip>` or `Cloud API`), usage analytics (`Load Usage`), a route selector (`Auto (LAN -> Cloud)`, `LAN UDP Only`, `Cloud API`), and a primary power toggle for fans.
+- **Sidebar**: Displays all fans on your account with real-time search filtering, online/offline indicators, `LAN` discovery badges, and current power/speed summaries. Switching between fans uses the cached `device_id=all` state snapshot without consuming extra API quota.
+- **Hero Header**: Shows fan metadata, online status, active transport route (`LAN · <ip>` or `Cloud API`), usage analytics (`Load Usage`), a route selector (`Auto (LAN -> Cloud)`, `LAN UDP Only`, `Cloud API`), and a primary power toggle.
 - **Fan Controls**:
   - One-click `1`–`6` speed selector and a one-click `speedDelta` step bar (`-5..-1` and `+1..+5`)
   - Toggle chips for Sleep Mode, LED Light, and series-specific Reverse Mode / Buzzer
   - One-click Timer bar (`Off`, `1h`, `2h`, `3h`, `6h`)
   - Brightness slider/presets (`25%`, `50%`, `75%`, `100%`) and colour temperature selector (`Warm`, `Cool`, `Daylight`) when reported in `supported_commands`
-- **Purifier & Lock Views**: Dedicated telemetry and controls for water purifiers and read-only lock status with one-click guest PIN generation and clipboard copy.
 
 ---
 
@@ -119,14 +119,14 @@ General syntax:
 python main.py <command> [arguments]
 ```
 
-Pass `--cloud` on control commands to send via `POST /send_command` instead of local UDP (required for water purifiers or remote/off-LAN control).
+Pass `--cloud` on control commands to send via `POST /send_command` instead of local UDP (useful when off-LAN).
 
 | Command | Arguments | Description |
 | --- | --- | --- |
 | `gui` | — | Launch the desktop GUI (default when no command is given) |
-| `devices` | — | List all devices and their `supported_commands` |
-| `state` | `<device_id\|all>` | Fetch the last reported state for one device or all devices |
-| `analytics` | `<device_id\|all>` | Fetch usage analytics (`kWh`/runtime or water saved/UV hours) |
+| `devices` | — | List fans and their `supported_commands` |
+| `state` | `<device_id\|all>` | Fetch the last reported state for one fan or all fans |
+| `analytics` | `<device_id\|all>` | Fetch energy (`kWh`) and runtime (`hours`) analytics |
 | `on` | `<device_id> [--cloud]` | Turn a fan on |
 | `off` | `<device_id> [--cloud]` | Turn a fan off |
 | `speed` | `<device_id> <1-6> [--cloud]` | Set absolute fan speed (`1` to `6`) |
@@ -136,7 +136,6 @@ Pass `--cloud` on control commands to send via `POST /send_command` instead of l
 | `timer` | `<device_id> <0\|1\|2\|3\|4> [--cloud]` | Set timer (`0` = off, `1` = 1h, `2` = 2h, `3` = 3h, `4` = 6h) |
 | `brightness` | `<device_id> <10-100> [--cloud]` | Set light brightness percentage (supported models) |
 | `color` | `<device_id> <warm\|cool\|daylight> [--cloud]` | Set light colour mode (supported models) |
-| `pin` | `<device_id> [--hours N \| --start EPOCH --end EPOCH]` | Generate a temporary guest PIN for a smart lock |
 | `raw` | `<device_id> '<json_object>' [--cloud]` | Send a raw JSON command object |
 
 ### Examples
@@ -150,7 +149,6 @@ python main.py speed-delta YOUR_DEVICE_ID -1
 python main.py speed-delta YOUR_DEVICE_ID +2 --cloud
 python main.py brightness YOUR_DEVICE_ID 80 --cloud
 python main.py color YOUR_DEVICE_ID daylight --cloud
-python main.py pin YOUR_LOCK_ID --hours 4
 python main.py raw YOUR_DEVICE_ID '{"power": true, "speed": 3}'
 ```
 
@@ -160,7 +158,6 @@ python main.py raw YOUR_DEVICE_ID '{"power": true, "speed": 3}'
 
 - **Outbound Command Port**: UDP `5600` (local fan commands)
 - **Inbound Discovery & State Port**: UDP `5625` (fan beacons every second and hex-encoded state broadcasts after state changes)
-- Local UDP control applies to fans only; water purifiers and smart locks always communicate through the Atomberg Cloud API.
 - In `Auto (LAN -> Cloud)` mode, fan commands use local UDP whenever a LAN beacon is present and automatically fall back to Cloud API otherwise.
 
 ---
@@ -208,7 +205,7 @@ create-dmg \
 
 ## Disclaimer
 
-This is an unofficial third-party tool for Atomberg-compatible devices and is not affiliated with or endorsed by Atomberg Technologies.
+This is an unofficial third-party tool for Atomberg-compatible smart fans and is not affiliated with or endorsed by Atomberg Technologies.
 
 ## License
 
