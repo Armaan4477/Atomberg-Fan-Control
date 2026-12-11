@@ -16,24 +16,27 @@ from typing import Any, Callable, Dict, Optional
 from cryptography.fernet import Fernet
 import requests
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor
+from PyQt6.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
-    QCheckBox,
+    QButtonGroup,
     QComboBox,
     QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
+    QSplitter,
     QStackedWidget,
     QStatusBar,
     QVBoxLayout,
@@ -481,6 +484,32 @@ class AtombergClient:
             payload={"device_id": device_id, "command": command},
         )
 
+    def send_smart_command(
+        self,
+        device_id: str,
+        command: Dict[str, Any],
+        *,
+        transport: str = "auto",
+        allow_udp: bool = True,
+    ) -> Dict[str, Any]:
+        """Route command over LAN UDP or Cloud API according to transport preference."""
+        if not allow_udp or transport == "cloud":
+            res = self.send_command(device_id, command)
+            return {**res, "_transport": "cloud"}
+
+        if transport == "lan":
+            res = self.send_local_command(device_id, command)
+            return {**res, "_transport": "lan"}
+
+        # Auto: use instant LAN UDP if beacon IP is known, otherwise Cloud API.
+        self.start_udp_listener()
+        if self.get_local_ip(device_id):
+            res = self.send_local_command(device_id, command)
+            return {**res, "_transport": "lan"}
+
+        res = self.send_command(device_id, command)
+        return {**res, "_transport": "cloud"}
+
     def get_lock_dynamic_pin(
         self,
         device_id: str,
@@ -499,6 +528,23 @@ class AtombergClient:
         )
 
 
+class ApiWorker(QThread):
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, fn: Callable[[], Any], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            result = self._fn()
+        except Exception as exc:  # pylint: disable=broad-except
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(result)
+
+
 PURIFIER_MODES = [
     (0, "0 - RO Only"),
     (1, "1 - Adaptive"),
@@ -514,13 +560,73 @@ PURIFIER_FALLBACK_MODES = [
     (4, "4 - TasteTune (100-150 ppm)"),
 ]
 SPEED_DELTA_OPTIONS = [-5, -4, -3, -2, -1, 1, 2, 3, 4, 5]
-TIMER_OPTIONS = [
-    (0, "0 (Off)"),
-    (1, "1 (1h)"),
-    (2, "2 (2h)"),
-    (3, "3 (3h)"),
-    (4, "4 (6h)"),
+TRANSPORT_OPTIONS = [
+    ("auto", "Auto (LAN -> Cloud)"),
+    ("lan", "LAN UDP Only"),
+    ("cloud", "Cloud API"),
 ]
+
+
+class DeviceCardWidget(QWidget):
+    """Compact two-line card rendered inside each sidebar device row."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(5)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.name_label = QLabel()
+        self.name_label.setStyleSheet(
+            "font-size: 14px; font-weight: 600; color: #f1f5f9; background: transparent; padding: 1px 0px;"
+        )
+        self.lan_badge = QLabel("LAN")
+        self.lan_badge.setStyleSheet(
+            "font-size: 10px; font-weight: 700; color: #7dd3fc; background: #0f2d3f; "
+            "border: 1px solid #1e5b7d; border-radius: 6px; padding: 1px 6px;"
+        )
+        self.status_dot = QLabel("●")
+        self.status_dot.setStyleSheet("font-size: 11px; background: transparent;")
+        top.addWidget(self.name_label, 1)
+        top.addWidget(self.lan_badge)
+        top.addWidget(self.status_dot)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(6)
+        self.meta_label = QLabel()
+        self.meta_label.setStyleSheet("font-size: 12px; color: #7e92b5; background: transparent;")
+        self.summary_label = QLabel()
+        self.summary_label.setStyleSheet("font-size: 12px; font-weight: 600; color: #b7c6de; background: transparent;")
+        bottom.addWidget(self.meta_label, 1)
+        bottom.addWidget(self.summary_label)
+
+        root.addLayout(top)
+        root.addLayout(bottom)
+
+    def update_content(
+        self,
+        *,
+        name: str,
+        room: str,
+        series: str,
+        summary: str,
+        is_online: Optional[bool],
+        has_lan: bool,
+    ) -> None:
+        self.name_label.setText(name)
+        self.meta_label.setText(f"{room} · {series}")
+        self.summary_label.setText(summary)
+        self.lan_badge.setVisible(has_lan)
+        if is_online is True:
+            self.status_dot.setStyleSheet("font-size: 11px; color: #34d399; background: transparent;")
+        elif is_online is False:
+            self.status_dot.setStyleSheet("font-size: 11px; color: #fb7185; background: transparent;")
+        else:
+            self.status_dot.setStyleSheet("font-size: 11px; color: #64748b; background: transparent;")
 
 
 class AtombergWindow(QMainWindow):
@@ -528,27 +634,30 @@ class AtombergWindow(QMainWindow):
         super().__init__()
         self.client = client
         self.devices: list[Dict[str, Any]] = []
+        self.filtered_devices: list[Dict[str, Any]] = []
         self.selected_device: Optional[Dict[str, Any]] = None
         self.current_state: Dict[str, Any] = {}
+        self.states_by_id: Dict[str, Dict[str, Any]] = {}
         self.analytics_cache: Dict[str, Dict[str, Any]] = {}
+        self._active_workers: set[ApiWorker] = set()
+        self._last_generated_otp = ""
 
-        self.setWindowTitle("Atomberg Home Controller")
-        self.resize(1020, 740)
+        self.setWindowTitle("Atomberg Home")
+        self.resize(1120, 760)
+        self.setMinimumSize(920, 640)
 
         self._apply_styles()
-
-        self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
-
-        self.selection_page = self._build_selection_page()
-        self.control_page = self._build_control_page()
-        self.stack.addWidget(self.selection_page)
-        self.stack.addWidget(self.control_page)
+        self._build_ui()
 
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.showMessage("Loading your devices...")
+        self.status.showMessage("Connecting to Atomberg v2...")
+
         self.client.start_udp_listener()
+        self._udp_timer = QTimer(self)
+        self._udp_timer.setInterval(1000)
+        self._udp_timer.timeout.connect(self._sync_udp_live_state)
+        self._udp_timer.start()
 
         self.load_devices()
 
@@ -556,203 +665,479 @@ class AtombergWindow(QMainWindow):
         self.setStyleSheet(
             """
             QMainWindow {
-                background: #0b1220;
+                background: #0b0f17;
             }
             QWidget {
-                color: #d6e1ff;
+                color: #e2e8f0;
                 font-family: "Avenir Next", "Helvetica Neue", "Segoe UI";
-                font-size: 14px;
+                font-size: 13px;
             }
-            QLabel#title {
-                font-size: 34px;
-                font-weight: 700;
-                color: #f1f5ff;
+            QWidget#workspaceBg, QStackedWidget {
+                background: #0b0f17;
             }
-            QLabel#subtitle {
-                font-size: 15px;
-                color: #98acd8;
+            QLabel {
+                background: transparent;
+            }
+            QSplitter::handle {
+                background: #1b2436;
+                width: 1px;
+            }
+            QFrame#sidebar {
+                background: #0f1522;
+                border-right: 1px solid #1d273b;
             }
             QFrame#card {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                    stop:0 #121b31, stop:1 #1b2846);
-                border: 1px solid #2f4676;
+                background: #141c2d;
+                border: 1px solid #222f49;
                 border-radius: 14px;
             }
-            QListWidget {
-                background: #111a2e;
-                border: 1px solid #2f4676;
+            QFrame#heroCard {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                    stop:0 #182236, stop:1 #131b2c);
+                border: 1px solid #293856;
+                border-radius: 16px;
+            }
+            QFrame#errorBanner {
+                background: #331724;
+                border: 1px solid #8f3454;
                 border-radius: 10px;
-                padding: 6px;
+            }
+            QLabel#heroTitle {
+                font-size: 26px;
+                font-weight: 700;
+                color: #f8fafc;
+            }
+            QLabel#sectionTitle {
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.08em;
+                text-transform: uppercase;
+                color: #7d91b5;
+            }
+            QLabel#muted {
+                color: #8497b8;
+                font-size: 13px;
+            }
+            QLabel#pill {
+                background: #192338;
+                border: 1px solid #283754;
+                border-radius: 10px;
+                padding: 4px 10px;
+                font-size: 12px;
+                font-weight: 600;
+                color: #cbd5e1;
+            }
+            QLabel#pillOnline {
+                background: #0e2c24;
+                border: 1px solid #1a5c4a;
+                border-radius: 10px;
+                padding: 4px 10px;
+                font-size: 12px;
+                font-weight: 600;
+                color: #6ee7b7;
+            }
+            QLabel#pillOffline {
+                background: #2b1822;
+                border: 1px solid #6b2b43;
+                border-radius: 10px;
+                padding: 4px 10px;
+                font-size: 12px;
+                font-weight: 600;
+                color: #fda4af;
+            }
+            QLabel#pillLan {
+                background: #0f2d3f;
+                border: 1px solid #1d5d82;
+                border-radius: 10px;
+                padding: 4px 10px;
+                font-size: 12px;
+                font-weight: 600;
+                color: #7dd3fc;
+            }
+            QLineEdit {
+                background: #141c2d;
+                border: 1px solid #25334f;
+                border-radius: 10px;
+                padding: 8px 12px;
+                color: #f1f5f9;
+            }
+            QLineEdit:focus {
+                border-color: #10b981;
+            }
+            QListWidget {
+                background: transparent;
+                border: none;
+                outline: none;
             }
             QListWidget::item {
-                border-radius: 8px;
-                padding: 10px;
-                margin: 4px;
-                background: #16213b;
+                background: #131b2b;
+                border: 1px solid #1e2a42;
+                border-radius: 12px;
+                margin-bottom: 8px;
+            }
+            QListWidget::item:hover {
+                background: #182338;
+                border-color: #2d3f63;
             }
             QListWidget::item:selected {
-                background: #2c4f94;
-                color: #f5f8ff;
+                background: #182640;
+                border: 1px solid #10b981;
             }
             QPushButton {
-                background: #28467f;
-                color: #f5f8ff;
-                border: 1px solid #3f63a8;
+                background: #1b253b;
+                color: #e2e8f0;
+                border: 1px solid #2b3a59;
                 border-radius: 10px;
                 padding: 8px 14px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background: #365da7;
+                background: #23304d;
+                border-color: #3d517a;
+            }
+            QPushButton:pressed {
+                background: #161f33;
             }
             QPushButton:disabled {
-                background: #1b2a48;
-                color: #89a1d1;
-                border-color: #314a79;
+                background: #111827;
+                color: #556685;
+                border-color: #1c2538;
             }
             QPushButton#primary {
-                background: #21a07a;
-                border: 1px solid #35bb93;
+                background: #0f9f73;
+                border: 1px solid #1ec491;
+                color: #ffffff;
             }
             QPushButton#primary:hover {
-                background: #28bc90;
+                background: #12b583;
+            }
+            QPushButton#powerOff {
+                background: #1e283d;
+                border: 1px solid #32415e;
+                color: #cbd5e1;
+            }
+            QPushButton#powerOff:hover {
+                background: #27344f;
+                border-color: #465a82;
+                color: #f8fafc;
             }
             QPushButton#danger {
-                background: #a73c52;
-                border: 1px solid #c4576e;
+                background: #9f2d49;
+                border: 1px solid #c74666;
+                color: #ffffff;
             }
             QPushButton#danger:hover {
-                background: #bd4f67;
+                background: #b53656;
             }
-            QPushButton#ghost {
-                background: #17233e;
-                border: 1px solid #2f4676;
+            QPushButton#segment {
+                background: #182136;
+                border: 1px solid #273552;
+                border-radius: 10px;
+                padding: 10px 12px;
+                font-size: 14px;
+                font-weight: 700;
+                min-width: 36px;
             }
-            QGroupBox {
-                border: 1px solid #2f4676;
+            QPushButton#segment:hover {
+                background: #212e4a;
+                border-color: #3a4f7a;
+            }
+            QPushButton#segment:checked {
+                background: #0f9f73;
+                border-color: #2dd4a2;
+                color: #ffffff;
+            }
+            QPushButton#deltaDown {
+                background: #161e31;
+                border: 1px solid #29334d;
+                border-radius: 9px;
+                padding: 7px 6px;
+                font-size: 12px;
+                font-weight: 700;
+                color: #e99db2;
+                min-width: 30px;
+            }
+            QPushButton#deltaDown:hover {
+                background: #2a1b28;
+                border-color: #b84b6b;
+                color: #ffd8e2;
+            }
+            QPushButton#deltaUp {
+                background: #161e31;
+                border: 1px solid #243942;
+                border-radius: 9px;
+                padding: 7px 6px;
+                font-size: 12px;
+                font-weight: 700;
+                color: #7de2c4;
+                min-width: 30px;
+            }
+            QPushButton#deltaUp:hover {
+                background: #122d2a;
+                border-color: #10b981;
+                color: #d6fff2;
+            }
+            QPushButton#toggleChip {
+                background: #182136;
+                border: 1px solid #273552;
                 border-radius: 12px;
-                margin-top: 12px;
-                padding-top: 16px;
-                background: #111a2f;
+                padding: 12px 16px;
+                font-size: 13px;
                 font-weight: 600;
+                text-align: left;
             }
-            QGroupBox::title {
-                left: 12px;
-                padding: 0 6px;
-                color: #9db3e0;
+            QPushButton#toggleChip:hover {
+                background: #202c47;
+                border-color: #3a4f7a;
+            }
+            QPushButton#toggleChip:checked {
+                background: #10332b;
+                border: 1px solid #10b981;
+                color: #6ee7b7;
+            }
+            QPushButton#powerHero {
+                border-radius: 12px;
+                padding: 10px 20px;
+                font-size: 14px;
+                font-weight: 700;
+                min-width: 130px;
             }
             QComboBox, QSpinBox {
-                background: #16213b;
-                border: 1px solid #35558f;
-                border-radius: 8px;
-                padding: 6px;
+                background: #182136;
+                border: 1px solid #2a3958;
+                border-radius: 10px;
+                padding: 7px 12px;
                 min-height: 20px;
+                color: #e2e8f0;
             }
-            QCheckBox {
-                spacing: 8px;
-                color: #b7c8ec;
+            QComboBox QAbstractItemView {
+                background: #141c2d;
+                border: 1px solid #2a3958;
+                color: #e2e8f0;
+                selection-background-color: #0f9f73;
+                selection-color: #ffffff;
+                outline: none;
             }
             QSlider::groove:horizontal {
-                border: 1px solid #35558f;
-                background: #182645;
+                border: 1px solid #2a3958;
+                background: #182136;
                 height: 8px;
                 border-radius: 4px;
             }
+            QSlider::sub-page:horizontal {
+                background: #0f9f73;
+                border-radius: 4px;
+            }
             QSlider::handle:horizontal {
-                background: #2ec59a;
-                border: 1px solid #63d9b7;
-                width: 20px;
-                margin: -8px 0;
-                border-radius: 10px;
+                background: #34d399;
+                border: 2px solid #0b0f17;
+                width: 18px;
+                height: 18px;
+                margin: -6px 0;
+                border-radius: 9px;
+            }
+            QScrollArea, QScrollArea > QWidget > QWidget {
+                border: none;
+                background: #0b0f17;
+            }
+            QScrollBar:vertical {
+                background: #0b0f17;
+                width: 8px;
+                margin: 2px;
+            }
+            QScrollBar::handle:vertical {
+                background: #24324d;
+                border-radius: 4px;
+                min-height: 24px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
             }
             QStatusBar {
-                background: #0e1629;
-                border-top: 1px solid #243657;
-                color: #9eb2dc;
+                background: #090d14;
+                border-top: 1px solid #1b2436;
+                color: #8497b8;
             }
             """
         )
 
-    def _build_selection_page(self) -> QWidget:
+    def _build_ui(self) -> None:
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(1)
+        self.setCentralWidget(splitter)
+
+        # Left sidebar
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setMinimumWidth(285)
+        sidebar.setMaximumWidth(360)
+        sb_layout = QVBoxLayout(sidebar)
+        sb_layout.setContentsMargins(16, 18, 16, 16)
+        sb_layout.setSpacing(12)
+
+        brand_title = QLabel("Atomberg Home")
+        brand_title.setStyleSheet("font-size: 20px; font-weight: 700; color: #f6f8ff;")
+        brand_sub = QLabel("v2 API + Local LAN Control")
+        brand_sub.setObjectName("muted")
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search devices or rooms...")
+        self.search_input.setClearButtonEnabled(True)
+
+        sb_actions = QHBoxLayout()
+        sb_actions.setSpacing(8)
+        self.refresh_devices_btn = QPushButton("Refresh All")
+        self.refresh_devices_btn.setObjectName("primary")
+        self.load_analytics_btn = QPushButton("Load Usage")
+        sb_actions.addWidget(self.refresh_devices_btn, 1)
+        sb_actions.addWidget(self.load_analytics_btn)
+
+        self.device_list = QListWidget()
+        self.device_list.setSpacing(2)
+
+        self.sidebar_footer = QLabel("Loading devices...")
+        self.sidebar_footer.setObjectName("muted")
+        self.sidebar_footer.setStyleSheet("font-size: 12px; color: #7e94c2;")
+
+        sb_layout.addWidget(brand_title)
+        sb_layout.addWidget(brand_sub)
+        sb_layout.addWidget(self.search_input)
+        sb_layout.addLayout(sb_actions)
+        sb_layout.addWidget(self.device_list, 1)
+        sb_layout.addWidget(self.sidebar_footer)
+
+        # Right workspace
+        right_container = QWidget()
+        right_container.setObjectName("workspaceBg")
+        right_outer = QVBoxLayout(right_container)
+        right_outer.setContentsMargins(24, 20, 24, 18)
+        right_outer.setSpacing(12)
+
+        # Non-blocking inline error banner
+        self.error_banner = QFrame()
+        self.error_banner.setObjectName("errorBanner")
+        self.error_banner.setVisible(False)
+        banner_layout = QHBoxLayout(self.error_banner)
+        banner_layout.setContentsMargins(14, 10, 10, 10)
+        self.error_banner_label = QLabel()
+        self.error_banner_label.setWordWrap(True)
+        self.error_banner_label.setStyleSheet("color: #ffd4df; font-weight: 500;")
+        dismiss_btn = QPushButton("Dismiss")
+        dismiss_btn.clicked.connect(lambda: self.error_banner.setVisible(False))
+        banner_layout.addWidget(self.error_banner_label, 1)
+        banner_layout.addWidget(dismiss_btn)
+        right_outer.addWidget(self.error_banner)
+
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.viewport().setObjectName("workspaceBg")
+        scroll_body = QWidget()
+        scroll_body.setObjectName("workspaceBg")
+        scroll_layout = QVBoxLayout(scroll_body)
+        scroll_layout.setContentsMargins(0, 0, 6, 0)
+        scroll_layout.setSpacing(16)
+        scroll.setWidget(scroll_body)
+        right_outer.addWidget(scroll, 1)
+
+        # Workspace stack (empty vs active device)
+        self.workspace_stack = QStackedWidget()
+        scroll_layout.addWidget(self.workspace_stack)
+
+        self.empty_page = self._build_empty_page()
+        self.device_page = self._build_device_workspace()
+        self.workspace_stack.addWidget(self.empty_page)
+        self.workspace_stack.addWidget(self.device_page)
+
+        splitter.addWidget(sidebar)
+        splitter.addWidget(right_container)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([310, 810])
+
+        self.search_input.textChanged.connect(self._render_device_list)
+        self.refresh_devices_btn.clicked.connect(self.load_devices)
+        self.load_analytics_btn.clicked.connect(self.load_analytics)
+        self.device_list.currentRowChanged.connect(self._on_device_row_changed)
+
+    def _build_empty_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(16)
-
-        title = QLabel("Choose A Device")
-        title.setObjectName("title")
-        subtitle = QLabel("Atomberg v2 devices are loaded on launch. Pick one to open live controls.")
-        subtitle.setObjectName("subtitle")
-
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card = QFrame()
         card.setObjectName("card")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(18, 18, 18, 18)
-        card_layout.setSpacing(12)
-
-        self.device_list = QListWidget()
-        self.device_list.itemDoubleClicked.connect(self.open_selected_device)
-
-        actions = QHBoxLayout()
-        self.refresh_devices_btn = QPushButton("Refresh Devices")
-        self.open_controls_btn = QPushButton("Open Controls")
-        self.open_controls_btn.setObjectName("primary")
-        self.open_controls_btn.setEnabled(False)
-
-        actions.addWidget(self.refresh_devices_btn)
-        actions.addStretch(1)
-        actions.addWidget(self.open_controls_btn)
-
-        card_layout.addWidget(self.device_list)
-        card_layout.addLayout(actions)
-
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        layout.addWidget(card, 1)
-
-        self.device_list.itemSelectionChanged.connect(self._on_device_selection_changed)
-        self.refresh_devices_btn.clicked.connect(self.load_devices)
-        self.open_controls_btn.clicked.connect(self.open_selected_device)
-
+        card_layout.setContentsMargins(32, 32, 32, 32)
+        card_layout.setSpacing(8)
+        title = QLabel("Select a device")
+        title.setStyleSheet("font-size: 20px; font-weight: 700;")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub = QLabel("Pick any fan, water purifier, or smart lock from the sidebar to view live status and controls.")
+        sub.setObjectName("muted")
+        sub.setWordWrap(True)
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card_layout.addWidget(title)
+        card_layout.addWidget(sub)
+        layout.addWidget(card)
         return page
 
-    def _build_control_page(self) -> QWidget:
+    def _build_device_workspace(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(14)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
 
-        head = QFrame()
-        head.setObjectName("card")
-        head_layout = QHBoxLayout(head)
-        head_layout.setContentsMargins(16, 14, 16, 14)
+        # Hero header card
+        hero = QFrame()
+        hero.setObjectName("heroCard")
+        hero_layout = QVBoxLayout(hero)
+        hero_layout.setContentsMargins(20, 18, 20, 18)
+        hero_layout.setSpacing(12)
 
+        top_row = QHBoxLayout()
+        top_row.setSpacing(12)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(4)
         self.selected_device_label = QLabel("No device selected")
-        self.selected_device_label.setObjectName("title")
-        self.selected_device_label.setStyleSheet("font-size: 28px;")
-        self.selected_device_state = QLabel("State unknown")
-        self.selected_device_state.setObjectName("subtitle")
-        self.analytics_label = QLabel("Usage: click 'Load Analytics' to fetch")
-        self.analytics_label.setObjectName("subtitle")
+        self.selected_device_label.setObjectName("heroTitle")
+        self.selected_device_meta = QLabel("—")
+        self.selected_device_meta.setObjectName("muted")
+        title_col.addWidget(self.selected_device_label)
+        title_col.addWidget(self.selected_device_meta)
 
-        head_left = QVBoxLayout()
-        head_left.addWidget(self.selected_device_label)
-        head_left.addWidget(self.selected_device_state)
-        head_left.addWidget(self.analytics_label)
+        self.power_btn = QPushButton("Power: OFF")
+        self.power_btn.setObjectName("powerHero")
+        self.refresh_state_btn = QPushButton("Refresh")
+        top_row.addLayout(title_col, 1)
+        top_row.addWidget(self.refresh_state_btn)
+        top_row.addWidget(self.power_btn)
 
-        self.back_btn = QPushButton("Back To Devices")
-        self.back_btn.setObjectName("ghost")
-        self.refresh_state_btn = QPushButton("Refresh State")
-        self.load_analytics_btn = QPushButton("Load Analytics")
+        pills_row = QHBoxLayout()
+        pills_row.setSpacing(8)
+        self.online_pill = QLabel("Online")
+        self.online_pill.setObjectName("pill")
+        self.transport_pill = QLabel("Cloud API")
+        self.transport_pill.setObjectName("pill")
+        self.analytics_pill = QLabel("Usage: Not loaded")
+        self.analytics_pill.setObjectName("pill")
+        self.transport_combo = QComboBox()
+        for key, label in TRANSPORT_OPTIONS:
+            self.transport_combo.addItem(label, key)
 
-        right_buttons = QVBoxLayout()
-        right_buttons.addWidget(self.refresh_state_btn)
-        right_buttons.addWidget(self.load_analytics_btn)
-        right_buttons.addWidget(self.back_btn)
+        pills_row.addWidget(self.online_pill)
+        pills_row.addWidget(self.transport_pill)
+        pills_row.addWidget(self.analytics_pill)
+        pills_row.addStretch(1)
+        self.transport_label = QLabel("Route:")
+        self.transport_label.setObjectName("muted")
+        pills_row.addWidget(self.transport_label)
+        pills_row.addWidget(self.transport_combo)
 
-        head_layout.addLayout(head_left, 1)
-        head_layout.addLayout(right_buttons)
+        hero_layout.addLayout(top_row)
+        hero_layout.addLayout(pills_row)
+        layout.addWidget(hero)
 
+        # Device-specific control panels
         self.device_controls_stack = QStackedWidget()
         self.fan_panel = self._build_fan_panel()
         self.purifier_panel = self._build_purifier_panel()
@@ -760,130 +1145,170 @@ class AtombergWindow(QMainWindow):
         self.device_controls_stack.addWidget(self.fan_panel)
         self.device_controls_stack.addWidget(self.purifier_panel)
         self.device_controls_stack.addWidget(self.lock_panel)
-
-        layout.addWidget(head)
         layout.addWidget(self.device_controls_stack)
         layout.addStretch(1)
 
-        self.back_btn.clicked.connect(self.go_to_selection)
         self.refresh_state_btn.clicked.connect(self.refresh_selected_state)
-        self.load_analytics_btn.clicked.connect(self.load_analytics)
+        self.power_btn.clicked.connect(self.toggle_power)
+        self.transport_combo.currentIndexChanged.connect(self._update_transport_pill)
 
         return page
+
+    @staticmethod
+    def _make_card(title: str) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(18, 16, 18, 18)
+        layout.setSpacing(12)
+        header = QLabel(title)
+        header.setObjectName("sectionTitle")
+        layout.addWidget(header)
+        return card, layout
 
     def _build_fan_panel(self) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
 
-        quick = QGroupBox("Quick Actions")
-        quick_layout = QHBoxLayout(quick)
-        self.power_btn = QPushButton("Turn Power ON")
-        self.power_btn.setObjectName("primary")
-        self.rev_btn = QPushButton("Reverse Mode: OFF")
-        self.buzzer_btn = QPushButton("Buzzer: OFF")
-        self.cloud_checkbox = QCheckBox("Use Cloud API (fallback when off LAN)")
-        quick_layout.addWidget(self.power_btn)
-        quick_layout.addWidget(self.rev_btn)
-        quick_layout.addWidget(self.buzzer_btn)
-        quick_layout.addStretch(1)
-        quick_layout.addWidget(self.cloud_checkbox)
+        # Speed card (one-click 1..6 segmented buttons + one-click relative speedDelta strip)
+        speed_card, speed_layout = self._make_card("Fan Speed")
+        speed_top = QHBoxLayout()
+        speed_top.setSpacing(8)
+        self.speed_group = QButtonGroup(self)
+        self.speed_group.setExclusive(True)
+        self.speed_buttons: dict[int, QPushButton] = {}
+        for spd in range(1, 7):
+            btn = QPushButton(str(spd))
+            btn.setObjectName("segment")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _checked=False, s=spd: self.send_command({"speed": s}))
+            self.speed_group.addButton(btn, spd)
+            self.speed_buttons[spd] = btn
+            speed_top.addWidget(btn, 1)
 
-        speed_box = QGroupBox("Speed")
-        speed_layout = QVBoxLayout(speed_box)
-        speed_abs_row = QHBoxLayout()
-        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
-        self.speed_slider.setMinimum(1)
-        self.speed_slider.setMaximum(6)
-        self.speed_slider.setValue(1)
-        self.speed_value = QLabel("1")
-        self.speed_apply_btn = QPushButton("Set Speed To 1")
-        speed_abs_row.addWidget(self.speed_slider, 1)
-        speed_abs_row.addWidget(self.speed_value)
-        speed_abs_row.addWidget(self.speed_apply_btn)
+        self.speed_readout = QLabel("Speed 1")
+        self.speed_readout.setObjectName("pill")
+        speed_top.addSpacing(6)
+        speed_top.addWidget(self.speed_readout)
 
-        speed_rel_row = QHBoxLayout()
-        self.speed_down_btn = QPushButton("-1")
-        self.speed_up_btn = QPushButton("+1")
-        self.speed_delta_combo = QComboBox()
+        self.speed_delta_container = QWidget()
+        speed_delta_row = QHBoxLayout(self.speed_delta_container)
+        speed_delta_row.setContentsMargins(0, 2, 0, 0)
+        speed_delta_row.setSpacing(6)
+        delta_hint = QLabel("Step:")
+        delta_hint.setObjectName("muted")
+        speed_delta_row.addWidget(delta_hint)
+
+        self.speed_delta_buttons: dict[int, QPushButton] = {}
         for delta in SPEED_DELTA_OPTIONS:
+            if delta == 1:
+                sep = QLabel("·")
+                sep.setObjectName("muted")
+                sep.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                speed_delta_row.addWidget(sep)
             label = f"+{delta}" if delta > 0 else str(delta)
-            self.speed_delta_combo.addItem(label, delta)
-        self.speed_delta_combo.setCurrentIndex(self.speed_delta_combo.findData(1))
-        self.speed_delta_apply_btn = QPushButton("Apply Speed Delta")
-        speed_rel_row.addWidget(QLabel("Relative:"))
-        speed_rel_row.addWidget(self.speed_down_btn)
-        speed_rel_row.addWidget(self.speed_up_btn)
-        speed_rel_row.addSpacing(12)
-        speed_rel_row.addWidget(QLabel("Delta:"))
-        speed_rel_row.addWidget(self.speed_delta_combo)
-        speed_rel_row.addWidget(self.speed_delta_apply_btn)
-        speed_rel_row.addStretch(1)
+            btn = QPushButton(label)
+            btn.setObjectName("deltaUp" if delta > 0 else "deltaDown")
+            action = "Increase" if delta > 0 else "Decrease"
+            btn.setToolTip(f"{action} speed by {abs(delta)} (speedDelta: {delta})")
+            btn.clicked.connect(lambda _checked=False, d=delta: self.send_command({"speedDelta": d}))
+            self.speed_delta_buttons[delta] = btn
+            speed_delta_row.addWidget(btn, 1)
 
-        speed_layout.addLayout(speed_abs_row)
-        speed_layout.addLayout(speed_rel_row)
+        speed_layout.addLayout(speed_top)
+        speed_layout.addWidget(self.speed_delta_container)
 
-        mode_box = QGroupBox("Modes")
-        mode_layout = QHBoxLayout(mode_box)
-        self.sleep_btn = QPushButton("Turn Sleep ON")
-        self.led_btn = QPushButton("Turn LED ON")
-        self.timer_combo = QComboBox()
-        for value, label in TIMER_OPTIONS:
-            self.timer_combo.addItem(label, value)
-        self.timer_apply_btn = QPushButton("Set Timer (Current: 0h)")
-        mode_layout.addWidget(self.sleep_btn)
-        mode_layout.addWidget(self.led_btn)
-        mode_layout.addWidget(self.timer_combo)
-        mode_layout.addWidget(self.timer_apply_btn)
+        # Modes & Timer card
+        modes_card, modes_layout = self._make_card("Modes & Timer")
+        toggles_row = QHBoxLayout()
+        toggles_row.setSpacing(10)
+        self.sleep_btn = QPushButton("Sleep Mode: OFF")
+        self.sleep_btn.setObjectName("toggleChip")
+        self.sleep_btn.setCheckable(True)
+        self.led_btn = QPushButton("LED Light: OFF")
+        self.led_btn.setObjectName("toggleChip")
+        self.led_btn.setCheckable(True)
+        self.rev_btn = QPushButton("Reverse Mode: OFF")
+        self.rev_btn.setObjectName("toggleChip")
+        self.rev_btn.setCheckable(True)
+        self.buzzer_btn = QPushButton("Buzzer: OFF")
+        self.buzzer_btn.setObjectName("toggleChip")
+        self.buzzer_btn.setCheckable(True)
+        toggles_row.addWidget(self.sleep_btn, 1)
+        toggles_row.addWidget(self.led_btn, 1)
+        toggles_row.addWidget(self.rev_btn, 1)
+        toggles_row.addWidget(self.buzzer_btn, 1)
 
-        self.light_box = QGroupBox("Light Brightness & Colour")
-        light_layout = QGridLayout(self.light_box)
+        timer_row = QHBoxLayout()
+        timer_row.setSpacing(8)
+        timer_lbl = QLabel("Timer:")
+        timer_lbl.setObjectName("muted")
+        timer_row.addWidget(timer_lbl)
+        self.timer_group = QButtonGroup(self)
+        self.timer_group.setExclusive(True)
+        self.timer_buttons: dict[int, QPushButton] = {}
+        for slot, text in [(0, "Off"), (1, "1h"), (2, "2h"), (3, "3h"), (4, "6h")]:
+            btn = QPushButton(text)
+            btn.setObjectName("segment")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _checked=False, v=slot: self.send_command({"timer": v}))
+            self.timer_group.addButton(btn, slot)
+            self.timer_buttons[slot] = btn
+            timer_row.addWidget(btn, 1)
+
+        modes_layout.addLayout(toggles_row)
+        modes_layout.addLayout(timer_row)
+
+        # Light Brightness & Colour card (shown only on supported series)
+        self.light_card, light_layout = self._make_card("Light Brightness & Colour")
+        bright_row = QHBoxLayout()
+        bright_row.setSpacing(10)
         self.brightness_slider = QSlider(Qt.Orientation.Horizontal)
-        self.brightness_slider.setMinimum(10)
-        self.brightness_slider.setMaximum(100)
+        self.brightness_slider.setRange(10, 100)
         self.brightness_slider.setValue(50)
         self.brightness_value = QLabel("50%")
-        self.brightness_apply_btn = QPushButton("Set Brightness To 50%")
-        self.color_combo = QComboBox()
-        self.color_combo.addItems(["warm", "cool", "daylight"])
-        self.color_apply_btn = QPushButton("Set Colour")
-        light_layout.addWidget(QLabel("Brightness:"), 0, 0)
-        light_layout.addWidget(self.brightness_slider, 0, 1)
-        light_layout.addWidget(self.brightness_value, 0, 2)
-        light_layout.addWidget(self.brightness_apply_btn, 0, 3)
-        light_layout.addWidget(QLabel("Light Colour:"), 1, 0)
-        light_layout.addWidget(self.color_combo, 1, 1, 1, 2)
-        light_layout.addWidget(self.color_apply_btn, 1, 3)
+        self.brightness_value.setMinimumWidth(42)
+        bright_row.addWidget(QLabel("Brightness"))
+        bright_row.addWidget(self.brightness_slider, 1)
+        bright_row.addWidget(self.brightness_value)
+        for preset in (25, 50, 75, 100):
+            pbtn = QPushButton(f"{preset}%")
+            pbtn.clicked.connect(lambda _checked=False, p=preset: self.send_command({"brightness": p}))
+            bright_row.addWidget(pbtn)
 
-        layout.addWidget(quick)
-        layout.addWidget(speed_box)
-        layout.addWidget(mode_box)
-        layout.addWidget(self.light_box)
+        color_row = QHBoxLayout()
+        color_row.setSpacing(8)
+        color_lbl = QLabel("Colour:")
+        color_lbl.setObjectName("muted")
+        color_row.addWidget(color_lbl)
+        self.color_group = QButtonGroup(self)
+        self.color_group.setExclusive(True)
+        self.color_buttons: dict[str, QPushButton] = {}
+        for mode_val, label in [("warm", "Warm"), ("cool", "Cool"), ("daylight", "Daylight")]:
+            btn = QPushButton(label)
+            btn.setObjectName("segment")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _checked=False, m=mode_val: self.send_command({"light_mode": m}))
+            self.color_group.addButton(btn)
+            self.color_buttons[mode_val] = btn
+            color_row.addWidget(btn, 1)
 
-        self.power_btn.clicked.connect(self.toggle_power)
-        self.rev_btn.clicked.connect(self.toggle_reverse)
-        self.buzzer_btn.clicked.connect(self.toggle_buzzer)
-        self.speed_slider.valueChanged.connect(self._on_speed_slider_changed)
-        self.speed_apply_btn.clicked.connect(
-            lambda: self.send_command({"speed": int(self.speed_slider.value())})
-        )
-        self.speed_down_btn.clicked.connect(lambda: self.send_command({"speedDelta": -1}))
-        self.speed_up_btn.clicked.connect(lambda: self.send_command({"speedDelta": 1}))
-        self.speed_delta_apply_btn.clicked.connect(
-            lambda: self.send_command({"speedDelta": int(self.speed_delta_combo.currentData())})
-        )
+        light_layout.addLayout(bright_row)
+        light_layout.addLayout(color_row)
+
+        layout.addWidget(speed_card)
+        layout.addWidget(modes_card)
+        layout.addWidget(self.light_card)
+
         self.sleep_btn.clicked.connect(self.toggle_sleep)
         self.led_btn.clicked.connect(self.toggle_led)
-        self.timer_apply_btn.clicked.connect(
-            lambda: self.send_command({"timer": int(self.timer_combo.currentData())})
-        )
-        self.brightness_slider.valueChanged.connect(self._on_brightness_slider_changed)
-        self.brightness_apply_btn.clicked.connect(
+        self.rev_btn.clicked.connect(self.toggle_reverse)
+        self.buzzer_btn.clicked.connect(self.toggle_buzzer)
+        self.brightness_slider.valueChanged.connect(self._on_brightness_preview)
+        self.brightness_slider.sliderReleased.connect(
             lambda: self.send_command({"brightness": int(self.brightness_slider.value())})
-        )
-        self.color_apply_btn.clicked.connect(
-            lambda: self.send_command({"light_mode": self.color_combo.currentText()})
         )
 
         return panel
@@ -892,50 +1317,57 @@ class AtombergWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
 
-        telemetry_box = QGroupBox("Water Quality & Diagnostics")
-        telemetry_layout = QVBoxLayout(telemetry_box)
+        telemetry_card, telemetry_layout = self._make_card("Water Quality & Diagnostics")
         self.purifier_telemetry_label = QLabel("TDS & fault status unavailable")
+        self.purifier_telemetry_label.setWordWrap(True)
         telemetry_layout.addWidget(self.purifier_telemetry_label)
 
-        controls_box = QGroupBox("Purifier Controls (Cloud API)")
-        controls_layout = QGridLayout(controls_box)
+        controls_card, controls_layout = self._make_card("Purification Controls (Cloud API)")
+        mode_grid = QGridLayout()
+        mode_grid.setSpacing(8)
+        self.purifier_mode_group = QButtonGroup(self)
+        self.purifier_mode_group.setExclusive(True)
+        self.purifier_mode_buttons: dict[int, QPushButton] = {}
+        for idx, (val, label) in enumerate(PURIFIER_MODES):
+            short = label.split(" - ", 1)[1]
+            btn = QPushButton(short)
+            btn.setObjectName("segment")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _checked=False, m=val: self.send_command({"mode": m}, force_cloud=True))
+            self.purifier_mode_group.addButton(btn, val)
+            self.purifier_mode_buttons[val] = btn
+            mode_grid.addWidget(btn, idx // 3, idx % 3)
 
-        self.purifier_mode_combo = QComboBox()
-        for value, label in PURIFIER_MODES:
-            self.purifier_mode_combo.addItem(label, value)
-        self.purifier_mode_btn = QPushButton("Set Mode")
-
+        extra_grid = QGridLayout()
+        extra_grid.setSpacing(10)
         self.purifier_fallback_combo = QComboBox()
         for value, label in PURIFIER_FALLBACK_MODES:
             self.purifier_fallback_combo.addItem(label, value)
         self.purifier_fallback_btn = QPushButton("Set Fallback")
-
         self.purifier_tds_spin = QSpinBox()
         self.purifier_tds_spin.setRange(100, 300)
         self.purifier_tds_spin.setValue(200)
-        self.purifier_tds_btn = QPushButton("Set TDS Threshold")
+        self.purifier_tds_btn = QPushButton("Set TDS")
+        self.purifier_idle_btn = QPushButton("Idle Sleep: OFF")
+        self.purifier_idle_btn.setObjectName("toggleChip")
+        self.purifier_idle_btn.setCheckable(True)
 
-        self.purifier_idle_btn = QPushButton("Turn Idle Sleep ON")
+        extra_grid.addWidget(QLabel("Fallback Mode:"), 0, 0)
+        extra_grid.addWidget(self.purifier_fallback_combo, 0, 1)
+        extra_grid.addWidget(self.purifier_fallback_btn, 0, 2)
+        extra_grid.addWidget(QLabel("TDS Threshold (ppm):"), 1, 0)
+        extra_grid.addWidget(self.purifier_tds_spin, 1, 1)
+        extra_grid.addWidget(self.purifier_tds_btn, 1, 2)
+        extra_grid.addWidget(self.purifier_idle_btn, 2, 0, 1, 3)
 
-        controls_layout.addWidget(QLabel("Purification Mode:"), 0, 0)
-        controls_layout.addWidget(self.purifier_mode_combo, 0, 1)
-        controls_layout.addWidget(self.purifier_mode_btn, 0, 2)
-        controls_layout.addWidget(QLabel("Fallback Mode:"), 1, 0)
-        controls_layout.addWidget(self.purifier_fallback_combo, 1, 1)
-        controls_layout.addWidget(self.purifier_fallback_btn, 1, 2)
-        controls_layout.addWidget(QLabel("TDS Threshold (ppm):"), 2, 0)
-        controls_layout.addWidget(self.purifier_tds_spin, 2, 1)
-        controls_layout.addWidget(self.purifier_tds_btn, 2, 2)
-        controls_layout.addWidget(self.purifier_idle_btn, 3, 0, 1, 3)
+        controls_layout.addLayout(mode_grid)
+        controls_layout.addLayout(extra_grid)
 
-        layout.addWidget(telemetry_box)
-        layout.addWidget(controls_box)
+        layout.addWidget(telemetry_card)
+        layout.addWidget(controls_card)
 
-        self.purifier_mode_btn.clicked.connect(
-            lambda: self.send_command({"mode": int(self.purifier_mode_combo.currentData())}, force_cloud=True)
-        )
         self.purifier_fallback_btn.clicked.connect(
             lambda: self.send_command({"fallback_mode": int(self.purifier_fallback_combo.currentData())}, force_cloud=True)
         )
@@ -950,51 +1382,85 @@ class AtombergWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
 
-        info_box = QGroupBox("Smart Lock Status (Read-Only)")
-        info_layout = QVBoxLayout(info_box)
+        info_card, info_layout = self._make_card("Smart Lock Status (Read-Only)")
         self.lock_info_label = QLabel("Lock status unavailable")
         self.lock_info_label.setWordWrap(True)
         info_layout.addWidget(self.lock_info_label)
 
-        pin_box = QGroupBox("Temporary Guest PIN")
-        pin_layout = QHBoxLayout(pin_box)
+        pin_card, pin_layout = self._make_card("Temporary Guest PIN")
+        pin_row = QHBoxLayout()
+        pin_row.setSpacing(10)
         self.lock_hours_label = QLabel("Validity (hours):")
         self.lock_hours_spin = QSpinBox()
         self.lock_hours_spin.setRange(1, 24)
         self.lock_hours_spin.setValue(4)
         self.lock_pin_btn = QPushButton("Generate Guest PIN")
         self.lock_pin_btn.setObjectName("primary")
-        self.lock_pin_result = QLabel("No PIN generated yet")
-        pin_layout.addWidget(self.lock_hours_label)
-        pin_layout.addWidget(self.lock_hours_spin)
-        pin_layout.addWidget(self.lock_pin_btn)
-        pin_layout.addWidget(self.lock_pin_result, 1)
+        self.lock_copy_btn = QPushButton("Copy PIN")
+        self.lock_copy_btn.setEnabled(False)
+        pin_row.addWidget(self.lock_hours_label)
+        pin_row.addWidget(self.lock_hours_spin)
+        pin_row.addWidget(self.lock_pin_btn)
+        pin_row.addWidget(self.lock_copy_btn)
+        pin_row.addStretch(1)
 
-        layout.addWidget(info_box)
-        layout.addWidget(pin_box)
+        self.lock_pin_result = QLabel("No PIN generated yet")
+        self.lock_pin_result.setStyleSheet("font-size: 16px; font-weight: 700; color: #7ef7d4;")
+        pin_layout.addLayout(pin_row)
+        pin_layout.addWidget(self.lock_pin_result)
+
+        layout.addWidget(info_card)
+        layout.addWidget(pin_card)
 
         self.lock_pin_btn.clicked.connect(self.generate_lock_pin)
+        self.lock_copy_btn.clicked.connect(self._copy_lock_pin)
 
         return panel
 
-    def _on_speed_slider_changed(self, value: int) -> None:
-        self.speed_value.setText(str(value))
-        self.speed_apply_btn.setText(f"Set Speed To {value}")
-
-    def _on_brightness_slider_changed(self, value: int) -> None:
+    def _on_brightness_preview(self, value: int) -> None:
         self.brightness_value.setText(f"{value}%")
-        self.brightness_apply_btn.setText(f"Set Brightness To {value}%")
 
-    def _set_button_variant(self, button: QPushButton, variant: str) -> None:
-        button.setObjectName(variant)
-        button.style().unpolish(button)
-        button.style().polish(button)
-        button.update()
+    def _show_error(self, message: str) -> None:
+        self.error_banner_label.setText(message)
+        self.error_banner.setVisible(True)
+        self.status.showMessage("Request failed", 5000)
 
-    def _on_device_selection_changed(self) -> None:
-        self.open_controls_btn.setEnabled(bool(self.device_list.selectedItems()))
+    def _clear_error(self) -> None:
+        self.error_banner.setVisible(False)
+
+    def _run_async(
+        self,
+        message: str,
+        fn: Callable[[], Any],
+        on_success: Callable[[Any], None],
+        *,
+        on_done: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self.status.showMessage(message)
+        worker = ApiWorker(fn, self)
+        self._active_workers.add(worker)
+
+        def _cleanup() -> None:
+            self._active_workers.discard(worker)
+            worker.deleteLater()
+            if on_done:
+                on_done()
+
+        def _handle_ok(result: Any) -> None:
+            self._clear_error()
+            self.status.showMessage("Done", 2500)
+            on_success(result)
+            _cleanup()
+
+        def _handle_err(err: str) -> None:
+            self._show_error(err)
+            _cleanup()
+
+        worker.succeeded.connect(_handle_ok)
+        worker.failed.connect(_handle_err)
+        worker.start()
 
     def _supported_command_names(self) -> set[str]:
         if not self.selected_device:
@@ -1008,53 +1474,238 @@ class AtombergWindow(QMainWindow):
             if isinstance(entry, dict) and entry.get("command")
         }
 
-    def _selected_device_type(self) -> str:
-        if not self.selected_device:
+    def _device_type_for(self, device: Optional[Dict[str, Any]]) -> str:
+        if not device:
             return "fan"
-        dtype = self.selected_device.get("device_type")
+        dtype = device.get("device_type")
         if isinstance(dtype, str) and dtype:
             return dtype
-        series = str(self.selected_device.get("series", ""))
+        series = str(device.get("series", ""))
         if series.startswith("W"):
             return "water_purifier"
-        if series == "G1" or series == "smart_lock_black":
+        if series in {"G1", "smart_lock_black"}:
             return "lock"
         return "fan"
+
+    def _selected_device_type(self) -> str:
+        return self._device_type_for(self.selected_device)
+
+    def _selected_device_id(self) -> str:
+        if not self.selected_device or not self.selected_device.get("device_id"):
+            raise RuntimeError("No device selected")
+        return str(self.selected_device["device_id"])
+
+    def _summarize_device_state(self, device: Dict[str, Any], state: Dict[str, Any]) -> str:
+        dtype = self._device_type_for(device)
+        if not state:
+            return "No state"
+        if state.get("is_online") is False:
+            return "Offline"
+        if dtype == "water_purifier":
+            tds = state.get("tank_tds")
+            return f"TDS {tds} ppm" if tds is not None else f"Mode {state.get('mode', '-')}"
+        if dtype == "lock":
+            bat = state.get("battery")
+            return f"Battery {bat}%" if bat is not None else "Lock"
+        power = bool(state.get("power", False))
+        speed = int(state.get("last_recorded_speed", 1) or 1)
+        return f"On · Speed {speed}" if power else f"Off · Speed {speed}"
+
+    def _render_device_list(self) -> None:
+        query = self.search_input.text().strip().lower()
+        selected_id = str(self.selected_device.get("device_id", "")) if self.selected_device else ""
+
+        self.device_list.blockSignals(True)
+        self.device_list.clear()
+        self.filtered_devices = []
+        row_to_select = -1
+
+        for device in self.devices:
+            name = str(device.get("name") or device.get("device_id") or "Unnamed Device")
+            room = str(device.get("room") or "Unknown Room")
+            series = str(device.get("series") or "?")
+            dev_id = str(device.get("device_id") or "")
+            haystack = f"{name} {room} {series} {dev_id}".lower()
+            if query and query not in haystack:
+                continue
+
+            self.filtered_devices.append(device)
+            state = self.states_by_id.get(dev_id, {})
+            is_online = state.get("is_online") if isinstance(state.get("is_online"), bool) else None
+            has_lan = bool(self.client.get_local_ip(dev_id)) if self._device_type_for(device) == "fan" else False
+
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, device)
+            card = DeviceCardWidget()
+            card.update_content(
+                name=name,
+                room=room,
+                series=series,
+                summary=self._summarize_device_state(device, state),
+                is_online=is_online,
+                has_lan=has_lan,
+            )
+            item.setSizeHint(card.sizeHint().expandedTo(QSize(0, 64)))
+            self.device_list.addItem(item)
+            self.device_list.setItemWidget(item, card)
+
+            if dev_id == selected_id:
+                row_to_select = self.device_list.count() - 1
+
+        if row_to_select < 0 and self.device_list.count() > 0:
+            row_to_select = 0
+
+        if row_to_select >= 0:
+            self.device_list.setCurrentRow(row_to_select)
+        self.device_list.blockSignals(False)
+
+        if row_to_select >= 0:
+            self._on_device_row_changed(row_to_select)
+        else:
+            self.selected_device = None
+            self.workspace_stack.setCurrentWidget(self.empty_page)
+
+        lan_count = sum(
+            1
+            for d in self.devices
+            if self._device_type_for(d) == "fan" and self.client.get_local_ip(str(d.get("device_id", "")))
+        )
+        self.sidebar_footer.setText(f"{len(self.devices)} device(s) · {lan_count} LAN ready")
+
+    def _refresh_sidebar_cards_in_place(self) -> None:
+        lan_count = 0
+        for row in range(self.device_list.count()):
+            item = self.device_list.item(row)
+            device = item.data(Qt.ItemDataRole.UserRole) if item else None
+            card = self.device_list.itemWidget(item) if item else None
+            if not isinstance(device, dict) or not isinstance(card, DeviceCardWidget):
+                continue
+            dev_id = str(device.get("device_id", ""))
+            state = self.states_by_id.get(dev_id, {})
+            is_online = state.get("is_online") if isinstance(state.get("is_online"), bool) else None
+            has_lan = bool(self.client.get_local_ip(dev_id)) if self._device_type_for(device) == "fan" else False
+            if has_lan:
+                lan_count += 1
+            card.update_content(
+                name=str(device.get("name") or dev_id or "Unnamed Device"),
+                room=str(device.get("room") or "Unknown Room"),
+                series=str(device.get("series") or "?"),
+                summary=self._summarize_device_state(device, state),
+                is_online=is_online,
+                has_lan=has_lan,
+            )
+        self.sidebar_footer.setText(f"{len(self.devices)} device(s) · {lan_count} LAN ready")
+
+    def _on_device_row_changed(self, row: int) -> None:
+        if row < 0 or row >= self.device_list.count():
+            self.selected_device = None
+            self.workspace_stack.setCurrentWidget(self.empty_page)
+            return
+        item = self.device_list.item(row)
+        device = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not isinstance(device, dict):
+            return
+
+        self.selected_device = device
+        dev_id = str(device.get("device_id", ""))
+        name = str(device.get("name") or dev_id or "Unnamed Device")
+        room = str(device.get("room") or "Unknown Room")
+        model = str(device.get("model") or "").strip()
+        series = str(device.get("series") or "?")
+        meta_parts = [room]
+        if model:
+            meta_parts.append(model)
+        meta_parts.append(f"Series {series}")
+        meta_parts.append(dev_id)
+
+        self.selected_device_label.setText(name)
+        self.selected_device_meta.setText("  ·  ".join(meta_parts))
+        self._configure_controls_for_device()
+
+        cached_state = self.states_by_id.get(dev_id)
+        if cached_state:
+            self._apply_state_to_controls(cached_state)
+        else:
+            self._apply_state_to_controls({})
+
+        self._apply_analytics_pill(self.analytics_cache.get(dev_id))
+        self._update_transport_pill()
+        self.workspace_stack.setCurrentWidget(self.device_page)
+
+    def open_selected_device(self) -> None:
+        self._on_device_row_changed(self.device_list.currentRow())
 
     def _configure_controls_for_device(self) -> None:
         dtype = self._selected_device_type()
         if dtype == "water_purifier":
+            self.power_btn.setVisible(False)
+            self.transport_label.setVisible(False)
+            self.transport_combo.setVisible(False)
             self.device_controls_stack.setCurrentWidget(self.purifier_panel)
-            self.load_analytics_btn.setEnabled(True)
             return
         if dtype == "lock":
+            self.power_btn.setVisible(False)
+            self.transport_label.setVisible(False)
+            self.transport_combo.setVisible(False)
             self.device_controls_stack.setCurrentWidget(self.lock_panel)
             is_sl1 = str((self.selected_device or {}).get("series", "")) == "smart_lock_black"
             self.lock_hours_label.setVisible(is_sl1)
             self.lock_hours_spin.setVisible(is_sl1)
             self.lock_pin_result.setText("No PIN generated yet")
-            self.load_analytics_btn.setEnabled(False)
-            self.analytics_label.setText("Usage: Analytics are not available for smart locks")
+            self.lock_copy_btn.setEnabled(False)
+            self._last_generated_otp = ""
             return
 
+        self.power_btn.setVisible(True)
+        self.transport_label.setVisible(True)
+        self.transport_combo.setVisible(True)
         self.device_controls_stack.setCurrentWidget(self.fan_panel)
-        self.load_analytics_btn.setEnabled(True)
+
         supported = self._supported_command_names()
-        # Fallback to base commands if supported_commands was omitted.
         has_speed_delta = not supported or "speedDelta" in supported
         has_brightness = "brightness" in supported
         has_color = "light_mode" in supported
-        self.speed_down_btn.setEnabled(has_speed_delta)
-        self.speed_up_btn.setEnabled(has_speed_delta)
-        self.speed_delta_combo.setEnabled(has_speed_delta)
-        self.speed_delta_apply_btn.setEnabled(has_speed_delta)
+
+        self.speed_delta_container.setVisible(has_speed_delta)
         self.rev_btn.setVisible("rev_mode" in supported)
         self.buzzer_btn.setVisible("buzzer_status" in supported)
-        self.light_box.setVisible(has_brightness or has_color)
+        self.light_card.setVisible(has_brightness or has_color)
         self.brightness_slider.setEnabled(has_brightness)
-        self.brightness_apply_btn.setEnabled(has_brightness)
-        self.color_combo.setEnabled(has_color)
-        self.color_apply_btn.setEnabled(has_color)
+        for btn in self.color_buttons.values():
+            btn.setEnabled(has_color)
+
+    def _update_transport_pill(self) -> None:
+        if not self.selected_device:
+            return
+        dtype = self._selected_device_type()
+        if dtype != "fan":
+            self.transport_pill.setText("Cloud API")
+            self.transport_pill.setObjectName("pill")
+            self._repolish(self.transport_pill)
+            return
+
+        dev_id = str(self.selected_device.get("device_id", ""))
+        local_ip = self.client.get_local_ip(dev_id)
+        mode = str(self.transport_combo.currentData() or "auto")
+        if mode == "cloud":
+            self.transport_pill.setText("Cloud API")
+            self.transport_pill.setObjectName("pill")
+        elif local_ip:
+            self.transport_pill.setText(f"LAN · {local_ip}")
+            self.transport_pill.setObjectName("pillLan")
+        elif mode == "lan":
+            self.transport_pill.setText("LAN · Waiting for beacon")
+            self.transport_pill.setObjectName("pillOffline")
+        else:
+            self.transport_pill.setText("Cloud fallback (no LAN beacon)")
+            self.transport_pill.setObjectName("pill")
+        self._repolish(self.transport_pill)
+
+    @staticmethod
+    def _repolish(widget: QWidget) -> None:
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
 
     def _extract_device_state(self, response: Dict[str, Any], device_id: str) -> Dict[str, Any]:
         message = response.get("message")
@@ -1074,7 +1725,18 @@ class AtombergWindow(QMainWindow):
     def _apply_state_to_controls(self, state: Dict[str, Any]) -> None:
         self.current_state = dict(state)
         dtype = self._selected_device_type()
-        is_online = bool(state.get("is_online", False))
+        is_online = state.get("is_online")
+
+        if is_online is True:
+            self.online_pill.setText("● Online")
+            self.online_pill.setObjectName("pillOnline")
+        elif is_online is False:
+            self.online_pill.setText("● Offline")
+            self.online_pill.setObjectName("pillOffline")
+        else:
+            self.online_pill.setText("● Unknown")
+            self.online_pill.setObjectName("pill")
+        self._repolish(self.online_pill)
 
         if dtype == "water_purifier":
             mode = state.get("mode")
@@ -1088,25 +1750,21 @@ class AtombergWindow(QMainWindow):
             choke_ok = "Healthy" if choke.get("healthy", True) else ", ".join(choke.get("codes", []))
             sys_ok = "Healthy" if sys_fault.get("healthy", True) else ", ".join(sys_fault.get("codes", []))
 
-            self.selected_device_state.setText(
-                f"Online: {'Yes' if is_online else 'No'}  |  Mode: {mode if mode is not None else '-'}"
-            )
             self.purifier_telemetry_label.setText(
-                f"Input TDS: {input_tds if input_tds is not None else '-'} ppm  |  "
+                f"Input TDS: {input_tds if input_tds is not None else '-'} ppm   ·   "
                 f"Tank TDS: {tank_tds if tank_tds is not None else '-'} ppm\n"
-                f"Choking faults: {choke_ok}  |  System faults: {sys_ok}"
+                f"Choking: {choke_ok}   ·   System: {sys_ok}"
             )
-            if mode is not None:
-                idx = self.purifier_mode_combo.findData(int(mode))
-                if idx >= 0:
-                    self.purifier_mode_combo.setCurrentIndex(idx)
+            if mode is not None and int(mode) in self.purifier_mode_buttons:
+                self.purifier_mode_buttons[int(mode)].setChecked(True)
             if fallback is not None:
                 idx = self.purifier_fallback_combo.findData(int(fallback))
                 if idx >= 0:
                     self.purifier_fallback_combo.setCurrentIndex(idx)
             if isinstance(tds_threshold, (int, float)):
                 self.purifier_tds_spin.setValue(max(100, min(300, int(tds_threshold))))
-            self.purifier_idle_btn.setText("Turn Idle Sleep OFF" if idle_sleep else "Turn Idle Sleep ON")
+            self.purifier_idle_btn.setChecked(bool(idle_sleep))
+            self.purifier_idle_btn.setText(f"Idle Sleep: {'ON' if idle_sleep else 'OFF'}")
             return
 
         if dtype == "lock":
@@ -1114,20 +1772,17 @@ class AtombergWindow(QMainWindow):
             unlocks = state.get("n_unlocks")
             fw = state.get("esp_fw_version")
             settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
-            self.selected_device_state.setText(
-                f"Online: {'Yes' if is_online else 'No'}  |  "
-                f"Battery: {f'{battery}%' if battery is not None else '-'}"
-            )
             settings_parts = [f"{k}: {v}" for k, v in settings.items()]
             self.lock_info_label.setText(
-                f"Unlocks: {unlocks if unlocks is not None else '-'}  |  "
+                f"Battery: {f'{battery}%' if battery is not None else '-'}   ·   "
+                f"Total Unlocks: {unlocks if unlocks is not None else '-'}   ·   "
                 f"Firmware: {fw or '-'}\n"
                 + ("Settings: " + ", ".join(settings_parts) if settings_parts else "No settings reported")
             )
             return
 
         power = bool(state.get("power", False))
-        speed = int(state.get("last_recorded_speed", 1) or 1)
+        speed = max(1, min(6, int(state.get("last_recorded_speed", 1) or 1)))
         sleep = bool(state.get("sleep_mode", False))
         led = bool(state.get("led", False))
         timer_hours = int(state.get("timer_hours", 0) or 0)
@@ -1136,219 +1791,171 @@ class AtombergWindow(QMainWindow):
         rev_mode = bool(state.get("rev_mode", False))
         buzzer = bool(state.get("buzzer_status", False))
 
-        summary = [
-            f"Online: {'Yes' if is_online else 'No'}",
-            f"Power: {'On' if power else 'Off'}",
-            f"Speed: {speed}",
-        ]
-        if brightness is not None:
-            summary.append(f"Brightness: {brightness}%")
-        if color:
-            summary.append(f"Colour: {color}")
-        self.selected_device_state.setText("  |  ".join(summary))
+        self.power_btn.setText("Power: ON" if power else "Power: OFF")
+        self.power_btn.setObjectName("primary" if power else "powerOff")
+        self._repolish(self.power_btn)
 
-        self.speed_slider.setValue(max(1, min(6, speed)))
-        self.power_btn.setText("Turn Power OFF" if power else "Turn Power ON")
-        self._set_button_variant(self.power_btn, "danger" if power else "primary")
-        self.sleep_btn.setText("Turn Sleep OFF" if sleep else "Turn Sleep ON")
-        self.led_btn.setText("Turn LED OFF" if led else "Turn LED ON")
+        if speed in self.speed_buttons:
+            self.speed_buttons[speed].setChecked(True)
+        self.speed_readout.setText(f"Speed {speed}")
+
+        self.sleep_btn.setChecked(sleep)
+        self.sleep_btn.setText(f"Sleep Mode: {'ON' if sleep else 'OFF'}")
+        self.led_btn.setChecked(led)
+        self.led_btn.setText(f"LED Light: {'ON' if led else 'OFF'}")
+        self.rev_btn.setChecked(rev_mode)
         self.rev_btn.setText(f"Reverse Mode: {'ON' if rev_mode else 'OFF'}")
+        self.buzzer_btn.setChecked(buzzer)
         self.buzzer_btn.setText(f"Buzzer: {'ON' if buzzer else 'OFF'}")
 
-        timer_idx = self.timer_combo.findData(timer_hours if timer_hours in [0, 1, 2, 3, 4] else 0)
-        if timer_idx >= 0:
-            self.timer_combo.setCurrentIndex(timer_idx)
-        timer_label = "6h" if timer_hours == 4 else f"{timer_hours}h"
-        self.timer_apply_btn.setText(f"Set Timer (Current: {timer_label})")
+        timer_slot = timer_hours if timer_hours in self.timer_buttons else 0
+        self.timer_buttons[timer_slot].setChecked(True)
 
         if isinstance(brightness, (int, float)):
-            self.brightness_slider.setValue(max(10, min(100, int(brightness))))
-        if isinstance(color, str):
-            color_idx = self.color_combo.findText(color)
-            if color_idx >= 0:
-                self.color_combo.setCurrentIndex(color_idx)
+            b_val = max(10, min(100, int(brightness)))
+            self.brightness_slider.setValue(b_val)
+            self.brightness_value.setText(f"{b_val}%")
 
-    def _apply_analytics_label(self, row: Optional[Dict[str, Any]]) -> None:
+        if isinstance(color, str) and color in self.color_buttons:
+            self.color_buttons[color].setChecked(True)
+
+    def _apply_analytics_pill(self, row: Optional[Dict[str, Any]]) -> None:
+        if self._selected_device_type() == "lock":
+            self.analytics_pill.setText("No lock analytics")
+            return
         if not row:
-            self.analytics_label.setText("Usage: No analytics reported for this device")
+            self.analytics_pill.setText("Usage: Click 'Load Usage'")
             return
         if "power_consumption" in row or "runtime" in row:
             kwh = row.get("power_consumption")
             hrs = row.get("runtime")
-            kwh_txt = f"{kwh:.2f} kWh" if isinstance(kwh, (int, float)) else "N/A"
-            hrs_txt = f"{hrs:.1f} h" if isinstance(hrs, (int, float)) else "N/A"
-            self.analytics_label.setText(f"Usage: {kwh_txt}  |  Runtime: {hrs_txt}")
+            kwh_txt = f"{kwh:.1f} kWh" if isinstance(kwh, (int, float)) else "-"
+            hrs_txt = f"{hrs:,.0f}h" if isinstance(hrs, (int, float)) else "-"
+            self.analytics_pill.setText(f"{kwh_txt} · {hrs_txt}")
         elif "water_saved_liters" in row or "uv_runtime_hours" in row:
             liters = row.get("water_saved_liters")
             uv = row.get("uv_runtime_hours")
-            liters_txt = f"{liters:.1f} L saved" if isinstance(liters, (int, float)) else "N/A"
-            uv_txt = f"{uv:.1f} h UV" if isinstance(uv, (int, float)) else "N/A"
-            self.analytics_label.setText(f"Usage: {liters_txt}  |  {uv_txt}")
+            l_txt = f"{liters:.0f}L saved" if isinstance(liters, (int, float)) else "-"
+            uv_txt = f"{uv:.0f}h UV" if isinstance(uv, (int, float)) else "-"
+            self.analytics_pill.setText(f"{l_txt} · {uv_txt}")
         else:
-            self.analytics_label.setText("Usage: No analytics fields reported")
-
-    def _selected_device_id(self) -> str:
-        if not self.selected_device or not self.selected_device.get("device_id"):
-            raise RuntimeError("No device selected")
-        return str(self.selected_device["device_id"])
-
-    def _run_action(self, message: str, fn: Callable[[], Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        self.status.showMessage(message)
-        QApplication.processEvents()
-        try:
-            result = fn()
-            self.status.showMessage("Done", 3000)
-            return result
-        except Exception as exc:  # pylint: disable=broad-except
-            self.status.showMessage("Request failed", 5000)
-            QMessageBox.critical(self, "Request Failed", str(exc))
-            return None
+            self.analytics_pill.setText("Usage: N/A")
 
     def load_devices(self) -> None:
-        result = self._run_action("Loading devices...", self.client.list_devices)
-        if result is None:
-            return
+        self.refresh_devices_btn.setEnabled(False)
 
-        message = result.get("message", {})
-        devices = message.get("devices_list", []) if isinstance(message, dict) else []
-        if not isinstance(devices, list):
-            devices = []
+        def _fetch_all() -> tuple[list[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+            dev_res = self.client.list_devices()
+            raw_list = dev_res.get("message", {}).get("devices_list", [])
+            devices = [d for d in raw_list if isinstance(d, dict)] if isinstance(raw_list, list) else []
 
-        self.devices = [item for item in devices if isinstance(item, dict)]
+            states: Dict[str, Dict[str, Any]] = {}
+            try:
+                st_res = self.client.get_device_state("all")
+                raw_states = st_res.get("message", {}).get("device_state", [])
+                entries = raw_states if isinstance(raw_states, list) else [raw_states]
+                for entry in entries:
+                    if isinstance(entry, dict) and isinstance(entry.get("device_id"), str):
+                        states[entry["device_id"]] = entry
+            except Exception:
+                pass
+            return devices, states
 
-        online_by_id: Dict[str, bool] = {}
-        try:
-            state_response = self.client.get_device_state("all")
-            state_message = state_response.get("message", {})
-            raw_state = state_message.get("device_state", []) if isinstance(state_message, dict) else []
-            state_entries = raw_state if isinstance(raw_state, list) else [raw_state]
-            for entry in state_entries:
-                if isinstance(entry, dict):
-                    device_id = entry.get("device_id")
-                    if isinstance(device_id, str):
-                        online_by_id[device_id] = bool(entry.get("is_online", False))
-        except Exception:
-            online_by_id = {}
+        def _on_ok(payload: tuple[list[Dict[str, Any]], Dict[str, Dict[str, Any]]]) -> None:
+            devices, states = payload
+            self.devices = devices
+            self.states_by_id.update(states)
+            self._render_device_list()
+            self.status.showMessage(f"Loaded {len(self.devices)} device(s)", 3500)
 
-        self.device_list.clear()
+        self._run_async(
+            "Refreshing devices & states...",
+            _fetch_all,
+            _on_ok,
+            on_done=lambda: self.refresh_devices_btn.setEnabled(True),
+        )
 
-        for device in self.devices:
-            name = device.get("name") or device.get("device_id") or "Unnamed Device"
-            room = device.get("room") or "Unknown Room"
-            series = device.get("series") or "?"
-            dtype = device.get("device_type") or "device"
-            device_id = device.get("device_id", "")
-            is_online = online_by_id.get(device_id)
-            if is_online is True:
-                status_label = "ONLINE"
-            elif is_online is False:
-                status_label = "OFFLINE"
-            else:
-                status_label = "UNKNOWN"
-            text = f"{name}  |  {room}  |  {dtype} ({series})  |  {status_label}"
-            item = QListWidgetItem(text)
-            item.setData(Qt.ItemDataRole.UserRole, device)
-            if is_online is True:
-                item.setForeground(QColor("#93ffd9"))
-            elif is_online is False:
-                item.setForeground(QColor("#ff9cb0"))
-            self.device_list.addItem(item)
-
-        self.open_controls_btn.setEnabled(self.device_list.count() > 0)
-        if self.device_list.count() > 0:
-            self.device_list.setCurrentRow(0)
-        self.status.showMessage(f"Loaded {len(self.devices)} device(s)", 4000)
-
-    def open_selected_device(self) -> None:
-        item = self.device_list.currentItem()
-        if item is None:
-            QMessageBox.information(self, "Select Device", "Choose a device to continue.")
-            return
-
-        device = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(device, dict):
-            QMessageBox.warning(self, "Selection Error", "Invalid device selection.")
-            return
-
-        self.selected_device = device
-        device_name = device.get("name") or device.get("device_id") or "Unnamed Device"
-        room = device.get("room") or "Unknown Room"
-        series = device.get("series") or "?"
-        self.selected_device_label.setText(f"{device_name} ({series})")
-        self.selected_device_state.setText(f"{room} | Loading latest state...")
-        self.analytics_label.setText("Usage: click 'Load Analytics' to fetch")
-        self._configure_controls_for_device()
-
-        cached_analytics = self.analytics_cache.get(str(device.get("device_id", "")))
-        if cached_analytics:
-            self._apply_analytics_label(cached_analytics)
-
-        self.refresh_selected_state(switch_page=True)
-
-    def refresh_selected_state(self, switch_page: bool = False) -> None:
+    def refresh_selected_state(self) -> None:
         if not self.selected_device:
             return
         device_id = self._selected_device_id()
-        result = self._run_action(
+
+        def _on_ok(result: Dict[str, Any]) -> None:
+            state = self._extract_device_state(result, device_id)
+            self.states_by_id[device_id] = state
+            if self.selected_device and self.selected_device.get("device_id") == device_id:
+                self._apply_state_to_controls(state)
+            self._refresh_sidebar_cards_in_place()
+
+        self._run_async(
             "Fetching latest state...",
             lambda: self.client.get_device_state(device_id),
+            _on_ok,
         )
-        if result is None:
-            return
-
-        state = self._extract_device_state(result, device_id)
-        self._apply_state_to_controls(state)
-        local_ip = self.client.get_local_ip(device_id)
-        if local_ip and self._selected_device_type() == "fan":
-            self.status.showMessage(f"Local control ready: {local_ip}:{self.client._command_port}", 4000)
-        if switch_page:
-            self.stack.setCurrentWidget(self.control_page)
 
     def load_analytics(self) -> None:
-        if not self.selected_device:
-            return
-        device_id = self._selected_device_id()
-        result = self._run_action(
+        self.load_analytics_btn.setEnabled(False)
+
+        def _on_ok(result: Dict[str, Any]) -> None:
+            rows = result.get("message", {}).get("device_state", [])
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and row.get("device_id"):
+                        self.analytics_cache[str(row["device_id"])] = row
+            if self.selected_device:
+                self._apply_analytics_pill(
+                    self.analytics_cache.get(str(self.selected_device.get("device_id", "")))
+                )
+            self.status.showMessage("Usage analytics loaded", 3500)
+
+        self._run_async(
             "Fetching usage analytics...",
             lambda: self.client.get_device_analytics("all"),
+            _on_ok,
+            on_done=lambda: self.load_analytics_btn.setEnabled(True),
         )
-        if result is None:
-            return
-        rows = result.get("message", {}).get("device_state", [])
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, dict) and row.get("device_id"):
-                    self.analytics_cache[str(row["device_id"])] = row
-        self._apply_analytics_label(self.analytics_cache.get(device_id))
+
+    def _sync_udp_live_state(self) -> None:
+        """Sync live LAN availability and UDP state broadcasts into the UI."""
+        changed_state = False
+        for device in self.devices:
+            if self._device_type_for(device) != "fan":
+                continue
+            dev_id = str(device.get("device_id", ""))
+            udp_state = self.client.get_udp_state(dev_id)
+            if udp_state:
+                existing = self.states_by_id.get(dev_id, {})
+                if int(udp_state.get("ts_epoch_seconds", 0)) > int(existing.get("ts_epoch_seconds", 0)):
+                    merged = {**existing, **udp_state}
+                    self.states_by_id[dev_id] = merged
+                    changed_state = True
+                    if self.selected_device and self.selected_device.get("device_id") == dev_id:
+                        self._apply_state_to_controls(merged)
+
+        self._refresh_sidebar_cards_in_place()
+        if self.selected_device:
+            self._update_transport_pill()
+        if changed_state:
+            self.status.showMessage("Live state synced from LAN UDP", 2000)
 
     def send_command(self, command: Dict[str, Any], force_cloud: bool = False) -> None:
         if not self.selected_device:
             return
         device_id = self._selected_device_id()
-        use_cloud = force_cloud or self._selected_device_type() != "fan" or self.cloud_checkbox.isChecked()
-        if use_cloud:
-            result = self._run_action(
-                "Sending Cloud API command...",
-                lambda: self.client.send_command(device_id, command),
-            )
-        else:
-            result = self._run_action(
-                "Sending local UDP command...",
-                lambda: self.client.send_local_command(device_id, command),
-            )
-        if result is None:
-            return
+        allow_udp = not force_cloud and self._selected_device_type() == "fan"
+        transport = "cloud" if not allow_udp else str(self.transport_combo.currentData() or "auto")
 
-        # Avoid extra API quota usage: update UI state optimistically.
-        updated_state = dict(self.current_state)
+        # Apply optimistic state immediately for snappy UX.
+        base_state = dict(self.states_by_id.get(device_id) or self.current_state)
+        updated_state = dict(base_state)
         for key, value in command.items():
             if key == "power":
                 updated_state["power"] = bool(value)
             elif key == "speed":
                 updated_state["last_recorded_speed"] = int(value)
             elif key == "speedDelta":
-                current_speed = int(updated_state.get("last_recorded_speed", 1) or 1)
-                updated_state["last_recorded_speed"] = max(1, min(6, current_speed + int(value)))
+                cur = int(updated_state.get("last_recorded_speed", 1) or 1)
+                updated_state["last_recorded_speed"] = max(1, min(6, cur + int(value)))
             elif key == "sleep":
                 updated_state["sleep_mode"] = bool(value)
             elif key == "led":
@@ -1365,13 +1972,30 @@ class AtombergWindow(QMainWindow):
                 updated_state["buzzer_status"] = bool(value)
             elif key in {"mode", "fallback_mode", "idle_sleep", "tds_threshold"}:
                 updated_state[key] = int(value)
-        if updated_state:
-            self._apply_state_to_controls(updated_state)
-        target_ip = result.get("target_ip")
-        if isinstance(target_ip, str):
-            self.status.showMessage(f"Command sent locally to {target_ip}:{self.client._command_port}", 3500)
-        elif use_cloud:
-            self.status.showMessage("Cloud command accepted", 3500)
+        updated_state["ts_epoch_seconds"] = int(time.time())
+
+        self.states_by_id[device_id] = updated_state
+        self._apply_state_to_controls(updated_state)
+        self._refresh_sidebar_cards_in_place()
+
+        def _on_ok(result: Dict[str, Any]) -> None:
+            via = result.get("_transport", transport)
+            target_ip = result.get("target_ip")
+            if via == "lan" and isinstance(target_ip, str):
+                self.status.showMessage(f"Sent via LAN UDP ({target_ip})", 3000)
+            else:
+                self.status.showMessage("Sent via Cloud API", 3000)
+
+        self._run_async(
+            "Sending command...",
+            lambda: self.client.send_smart_command(
+                device_id,
+                command,
+                transport=transport,
+                allow_udp=allow_udp,
+            ),
+            _on_ok,
+        )
 
     def generate_lock_pin(self) -> None:
         if not self.selected_device:
@@ -1383,20 +2007,32 @@ class AtombergWindow(QMainWindow):
         if series == "smart_lock_black":
             start_time = int(time.time())
             end_time = start_time + int(self.lock_hours_spin.value()) * 3600
-        result = self._run_action(
+
+        def _on_ok(result: Dict[str, Any]) -> None:
+            data = result.get("message", {}).get("data", {})
+            if isinstance(data, dict) and data.get("otp"):
+                otp = str(data.get("otp"))
+                start_ts = data.get("validStartTime")
+                end_ts = data.get("validEndTime")
+                self._last_generated_otp = otp
+                self.lock_copy_btn.setEnabled(True)
+                self.lock_pin_result.setText(f"PIN: {otp}   (valid {start_ts} -> {end_ts})")
+            else:
+                self.lock_pin_result.setText(json.dumps(result.get("message", {})))
+
+        self._run_async(
             "Generating guest PIN...",
             lambda: self.client.get_lock_dynamic_pin(device_id, start_time=start_time, end_time=end_time),
+            _on_ok,
         )
-        if result is None:
+
+    def _copy_lock_pin(self) -> None:
+        if not self._last_generated_otp:
             return
-        data = result.get("message", {}).get("data", {})
-        if isinstance(data, dict) and data.get("otp"):
-            otp = data.get("otp")
-            start_ts = data.get("validStartTime")
-            end_ts = data.get("validEndTime")
-            self.lock_pin_result.setText(f"PIN: {otp} (valid {start_ts} -> {end_ts})")
-        else:
-            self.lock_pin_result.setText(json.dumps(result.get("message", {})))
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self._last_generated_otp)
+            self.status.showMessage("Guest PIN copied to clipboard", 2500)
 
     def toggle_sleep(self) -> None:
         enabled = not bool(self.current_state.get("sleep_mode", False))
@@ -1422,9 +2058,11 @@ class AtombergWindow(QMainWindow):
         enabled = 0 if int(self.current_state.get("idle_sleep", 0) or 0) else 1
         self.send_command({"idle_sleep": enabled}, force_cloud=True)
 
-    def go_to_selection(self) -> None:
-        self.stack.setCurrentWidget(self.selection_page)
-        self.status.showMessage("Choose another device", 2000)
+    def closeEvent(self, event: Any) -> None:
+        self._udp_timer.stop()
+        for worker in list(self._active_workers):
+            worker.wait(1000)
+        super().closeEvent(event)
 
 
 def build_client() -> AtombergClient:
@@ -1582,6 +2220,9 @@ def run_cli(args: argparse.Namespace, client: AtombergClient) -> int:
 
 def run_gui(client: AtombergClient) -> int:
     app = QApplication(sys.argv)
+    icon_file = resource_path("icon.png")
+    if os.path.exists(icon_file):
+        app.setWindowIcon(QIcon(icon_file))
     window = AtombergWindow(client)
     window.show()
     return app.exec()
