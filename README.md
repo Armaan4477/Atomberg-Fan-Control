@@ -96,6 +96,7 @@ Available commands:
 - `on <device_id> [--cloud]`
 - `off <device_id> [--cloud]`
 - `speed <device_id> <1-6> [--cloud]`
+- `speed-delta <device_id> <-5..-1|1..5> [--cloud]` (alias: `speedDelta`)
 - `sleep <device_id> <on|off> [--cloud]`
 - `led <device_id> <on|off> [--cloud]`
 - `timer <device_id> <0|1|2|3|4> [--cloud]`
@@ -112,6 +113,8 @@ python main.py state all
 python main.py analytics all
 python main.py speed YOUR_DEVICE_ID 5
 python main.py speed YOUR_DEVICE_ID 5 --cloud
+python main.py speed-delta YOUR_DEVICE_ID -1
+python main.py speed-delta YOUR_DEVICE_ID +2 --cloud
 python main.py sleep YOUR_DEVICE_ID on
 python main.py brightness YOUR_DEVICE_ID 80 --cloud
 python main.py color YOUR_DEVICE_ID warm --cloud
@@ -128,7 +131,7 @@ The desktop app has two screens:
 
 Controls available in GUI:
 
-- Fans: Power, Speed (1 to 6), Sleep, LED, Timer (0 to 4), plus Brightness (10-100%), Light Colour, Reverse Mode, and Buzzer when supported by the fan series; local UDP by default with optional Cloud API toggle
+- Fans: Power, Speed (1 to 6), Relative Speed (`speedDelta` -5..+5 and `-1`/`+1`), Sleep, LED, Timer (0 to 4), plus Brightness (10-100%), Light Colour, Reverse Mode, and Buzzer when supported by the fan series; local UDP by default with optional Cloud API toggle
 - Water Purifiers: Mode, Fallback Mode, TDS Threshold, Idle Sleep, plus TDS/fault telemetry via Cloud API
 - Smart Locks: Read-only lock telemetry and temporary Guest PIN generation
 

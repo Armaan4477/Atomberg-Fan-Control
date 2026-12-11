@@ -513,6 +513,7 @@ PURIFIER_FALLBACK_MODES = [
     (3, "3 - TasteTune (75-125 ppm)"),
     (4, "4 - TasteTune (100-150 ppm)"),
 ]
+SPEED_DELTA_OPTIONS = [-5, -4, -3, -2, -1, 1, 2, 3, 4, 5]
 TIMER_OPTIONS = [
     (0, "0 (Off)"),
     (1, "1 (1h)"),
@@ -790,16 +791,38 @@ class AtombergWindow(QMainWindow):
         quick_layout.addWidget(self.cloud_checkbox)
 
         speed_box = QGroupBox("Speed")
-        speed_layout = QHBoxLayout(speed_box)
+        speed_layout = QVBoxLayout(speed_box)
+        speed_abs_row = QHBoxLayout()
         self.speed_slider = QSlider(Qt.Orientation.Horizontal)
         self.speed_slider.setMinimum(1)
         self.speed_slider.setMaximum(6)
         self.speed_slider.setValue(1)
         self.speed_value = QLabel("1")
         self.speed_apply_btn = QPushButton("Set Speed To 1")
-        speed_layout.addWidget(self.speed_slider, 1)
-        speed_layout.addWidget(self.speed_value)
-        speed_layout.addWidget(self.speed_apply_btn)
+        speed_abs_row.addWidget(self.speed_slider, 1)
+        speed_abs_row.addWidget(self.speed_value)
+        speed_abs_row.addWidget(self.speed_apply_btn)
+
+        speed_rel_row = QHBoxLayout()
+        self.speed_down_btn = QPushButton("-1")
+        self.speed_up_btn = QPushButton("+1")
+        self.speed_delta_combo = QComboBox()
+        for delta in SPEED_DELTA_OPTIONS:
+            label = f"+{delta}" if delta > 0 else str(delta)
+            self.speed_delta_combo.addItem(label, delta)
+        self.speed_delta_combo.setCurrentIndex(self.speed_delta_combo.findData(1))
+        self.speed_delta_apply_btn = QPushButton("Apply Speed Delta")
+        speed_rel_row.addWidget(QLabel("Relative:"))
+        speed_rel_row.addWidget(self.speed_down_btn)
+        speed_rel_row.addWidget(self.speed_up_btn)
+        speed_rel_row.addSpacing(12)
+        speed_rel_row.addWidget(QLabel("Delta:"))
+        speed_rel_row.addWidget(self.speed_delta_combo)
+        speed_rel_row.addWidget(self.speed_delta_apply_btn)
+        speed_rel_row.addStretch(1)
+
+        speed_layout.addLayout(speed_abs_row)
+        speed_layout.addLayout(speed_rel_row)
 
         mode_box = QGroupBox("Modes")
         mode_layout = QHBoxLayout(mode_box)
@@ -844,6 +867,11 @@ class AtombergWindow(QMainWindow):
         self.speed_slider.valueChanged.connect(self._on_speed_slider_changed)
         self.speed_apply_btn.clicked.connect(
             lambda: self.send_command({"speed": int(self.speed_slider.value())})
+        )
+        self.speed_down_btn.clicked.connect(lambda: self.send_command({"speedDelta": -1}))
+        self.speed_up_btn.clicked.connect(lambda: self.send_command({"speedDelta": 1}))
+        self.speed_delta_apply_btn.clicked.connect(
+            lambda: self.send_command({"speedDelta": int(self.speed_delta_combo.currentData())})
         )
         self.sleep_btn.clicked.connect(self.toggle_sleep)
         self.led_btn.clicked.connect(self.toggle_led)
@@ -1013,8 +1041,13 @@ class AtombergWindow(QMainWindow):
         self.load_analytics_btn.setEnabled(True)
         supported = self._supported_command_names()
         # Fallback to base commands if supported_commands was omitted.
+        has_speed_delta = not supported or "speedDelta" in supported
         has_brightness = "brightness" in supported
         has_color = "light_mode" in supported
+        self.speed_down_btn.setEnabled(has_speed_delta)
+        self.speed_up_btn.setEnabled(has_speed_delta)
+        self.speed_delta_combo.setEnabled(has_speed_delta)
+        self.speed_delta_apply_btn.setEnabled(has_speed_delta)
         self.rev_btn.setVisible("rev_mode" in supported)
         self.buzzer_btn.setVisible("buzzer_status" in supported)
         self.light_box.setVisible(has_brightness or has_color)
@@ -1313,6 +1346,9 @@ class AtombergWindow(QMainWindow):
                 updated_state["power"] = bool(value)
             elif key == "speed":
                 updated_state["last_recorded_speed"] = int(value)
+            elif key == "speedDelta":
+                current_speed = int(updated_state.get("last_recorded_speed", 1) or 1)
+                updated_state["last_recorded_speed"] = max(1, min(6, current_speed + int(value)))
             elif key == "sleep":
                 updated_state["sleep_mode"] = bool(value)
             elif key == "led":
@@ -1440,6 +1476,20 @@ def build_cli_parser() -> argparse.ArgumentParser:
     speed.add_argument("device_id", help="Device ID")
     speed.add_argument("value", type=int, choices=[1, 2, 3, 4, 5, 6], help="Speed")
 
+    speed_delta = sub.add_parser(
+        "speed-delta",
+        aliases=["speedDelta"],
+        parents=[cloud_parent],
+        help="Change speed relatively (-5..-1 or 1..5)",
+    )
+    speed_delta.add_argument("device_id", help="Device ID")
+    speed_delta.add_argument(
+        "delta",
+        type=int,
+        choices=SPEED_DELTA_OPTIONS,
+        help="Relative speed delta (-5..-1, 1..5)",
+    )
+
     sleep = sub.add_parser("sleep", parents=[cloud_parent], help="Enable/disable sleep mode")
     sleep.add_argument("device_id", help="Device ID")
     sleep.add_argument("mode", choices=["on", "off"], help="Sleep mode")
@@ -1503,6 +1553,8 @@ def run_cli(args: argparse.Namespace, client: AtombergClient) -> int:
         out = _dispatch(args.device_id, {"power": False})
     elif args.cmd == "speed":
         out = _dispatch(args.device_id, {"speed": args.value})
+    elif args.cmd in {"speed-delta", "speedDelta"}:
+        out = _dispatch(args.device_id, {"speedDelta": args.delta})
     elif args.cmd == "sleep":
         out = _dispatch(args.device_id, {"sleep": args.mode == "on"})
     elif args.cmd == "timer":
