@@ -23,19 +23,15 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QFrame,
-    QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
-    QSpinBox,
     QSplitter,
     QStackedWidget,
     QStatusBar,
@@ -490,10 +486,9 @@ class AtombergClient:
         command: Dict[str, Any],
         *,
         transport: str = "auto",
-        allow_udp: bool = True,
     ) -> Dict[str, Any]:
-        """Route command over LAN UDP or Cloud API according to transport preference."""
-        if not allow_udp or transport == "cloud":
+        """Route fan command over LAN UDP or Cloud API according to transport preference."""
+        if transport == "cloud":
             res = self.send_command(device_id, command)
             return {**res, "_transport": "cloud"}
 
@@ -509,23 +504,6 @@ class AtombergClient:
 
         res = self.send_command(device_id, command)
         return {**res, "_transport": "cloud"}
-
-    def get_lock_dynamic_pin(
-        self,
-        device_id: str,
-        start_time: Optional[int] = None,
-        end_time: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"device_id": device_id}
-        if start_time is not None:
-            body["start_time"] = int(start_time)
-        if end_time is not None:
-            body["end_time"] = int(end_time)
-        return self._request(
-            "POST",
-            "/get_lock_dynamic_pin",
-            payload=body,
-        )
 
 
 class ApiWorker(QThread):
@@ -545,20 +523,6 @@ class ApiWorker(QThread):
         self.succeeded.emit(result)
 
 
-PURIFIER_MODES = [
-    (0, "0 - RO Only"),
-    (1, "1 - Adaptive"),
-    (2, "2 - TasteTune (50-100 ppm)"),
-    (3, "3 - TasteTune (75-125 ppm)"),
-    (4, "4 - TasteTune (100-150 ppm)"),
-    (10, "10 - Vacay"),
-]
-PURIFIER_FALLBACK_MODES = [
-    (0, "0 - RO Only"),
-    (2, "2 - TasteTune (50-100 ppm)"),
-    (3, "3 - TasteTune (75-125 ppm)"),
-    (4, "4 - TasteTune (100-150 ppm)"),
-]
 SPEED_DELTA_OPTIONS = [-5, -4, -3, -2, -1, 1, 2, 3, 4, 5]
 TRANSPORT_OPTIONS = [
     ("auto", "Auto (LAN -> Cloud)"),
@@ -640,7 +604,6 @@ class AtombergWindow(QMainWindow):
         self.states_by_id: Dict[str, Dict[str, Any]] = {}
         self.analytics_cache: Dict[str, Dict[str, Any]] = {}
         self._active_workers: set[ApiWorker] = set()
-        self._last_generated_otp = ""
 
         self.setWindowTitle("Atomberg Home")
         self.resize(1120, 760)
@@ -902,7 +865,7 @@ class AtombergWindow(QMainWindow):
                 font-weight: 700;
                 min-width: 130px;
             }
-            QComboBox, QSpinBox {
+            QComboBox {
                 background: #182136;
                 border: 1px solid #2a3958;
                 border-radius: 10px;
@@ -981,7 +944,7 @@ class AtombergWindow(QMainWindow):
         brand_sub.setObjectName("muted")
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search devices or rooms...")
+        self.search_input.setPlaceholderText("Search fans or rooms...")
         self.search_input.setClearButtonEnabled(True)
 
         sb_actions = QHBoxLayout()
@@ -995,7 +958,7 @@ class AtombergWindow(QMainWindow):
         self.device_list = QListWidget()
         self.device_list.setSpacing(2)
 
-        self.sidebar_footer = QLabel("Loading devices...")
+        self.sidebar_footer = QLabel("Loading fans...")
         self.sidebar_footer.setObjectName("muted")
         self.sidebar_footer.setStyleSheet("font-size: 12px; color: #7e94c2;")
 
@@ -1069,10 +1032,10 @@ class AtombergWindow(QMainWindow):
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(32, 32, 32, 32)
         card_layout.setSpacing(8)
-        title = QLabel("Select a device")
+        title = QLabel("Select a fan")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub = QLabel("Pick any fan, water purifier, or smart lock from the sidebar to view live status and controls.")
+        sub = QLabel("Pick any fan from the sidebar to view live status and controls.")
         sub.setObjectName("muted")
         sub.setWordWrap(True)
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1137,15 +1100,9 @@ class AtombergWindow(QMainWindow):
         hero_layout.addLayout(pills_row)
         layout.addWidget(hero)
 
-        # Device-specific control panels
-        self.device_controls_stack = QStackedWidget()
+        # Fan controls
         self.fan_panel = self._build_fan_panel()
-        self.purifier_panel = self._build_purifier_panel()
-        self.lock_panel = self._build_lock_panel()
-        self.device_controls_stack.addWidget(self.fan_panel)
-        self.device_controls_stack.addWidget(self.purifier_panel)
-        self.device_controls_stack.addWidget(self.lock_panel)
-        layout.addWidget(self.device_controls_stack)
+        layout.addWidget(self.fan_panel)
         layout.addStretch(1)
 
         self.refresh_state_btn.clicked.connect(self.refresh_selected_state)
@@ -1313,112 +1270,6 @@ class AtombergWindow(QMainWindow):
 
         return panel
 
-    def _build_purifier_panel(self) -> QWidget:
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
-
-        telemetry_card, telemetry_layout = self._make_card("Water Quality & Diagnostics")
-        self.purifier_telemetry_label = QLabel("TDS & fault status unavailable")
-        self.purifier_telemetry_label.setWordWrap(True)
-        telemetry_layout.addWidget(self.purifier_telemetry_label)
-
-        controls_card, controls_layout = self._make_card("Purification Controls (Cloud API)")
-        mode_grid = QGridLayout()
-        mode_grid.setSpacing(8)
-        self.purifier_mode_group = QButtonGroup(self)
-        self.purifier_mode_group.setExclusive(True)
-        self.purifier_mode_buttons: dict[int, QPushButton] = {}
-        for idx, (val, label) in enumerate(PURIFIER_MODES):
-            short = label.split(" - ", 1)[1]
-            btn = QPushButton(short)
-            btn.setObjectName("segment")
-            btn.setCheckable(True)
-            btn.clicked.connect(lambda _checked=False, m=val: self.send_command({"mode": m}, force_cloud=True))
-            self.purifier_mode_group.addButton(btn, val)
-            self.purifier_mode_buttons[val] = btn
-            mode_grid.addWidget(btn, idx // 3, idx % 3)
-
-        extra_grid = QGridLayout()
-        extra_grid.setSpacing(10)
-        self.purifier_fallback_combo = QComboBox()
-        for value, label in PURIFIER_FALLBACK_MODES:
-            self.purifier_fallback_combo.addItem(label, value)
-        self.purifier_fallback_btn = QPushButton("Set Fallback")
-        self.purifier_tds_spin = QSpinBox()
-        self.purifier_tds_spin.setRange(100, 300)
-        self.purifier_tds_spin.setValue(200)
-        self.purifier_tds_btn = QPushButton("Set TDS")
-        self.purifier_idle_btn = QPushButton("Idle Sleep: OFF")
-        self.purifier_idle_btn.setObjectName("toggleChip")
-        self.purifier_idle_btn.setCheckable(True)
-
-        extra_grid.addWidget(QLabel("Fallback Mode:"), 0, 0)
-        extra_grid.addWidget(self.purifier_fallback_combo, 0, 1)
-        extra_grid.addWidget(self.purifier_fallback_btn, 0, 2)
-        extra_grid.addWidget(QLabel("TDS Threshold (ppm):"), 1, 0)
-        extra_grid.addWidget(self.purifier_tds_spin, 1, 1)
-        extra_grid.addWidget(self.purifier_tds_btn, 1, 2)
-        extra_grid.addWidget(self.purifier_idle_btn, 2, 0, 1, 3)
-
-        controls_layout.addLayout(mode_grid)
-        controls_layout.addLayout(extra_grid)
-
-        layout.addWidget(telemetry_card)
-        layout.addWidget(controls_card)
-
-        self.purifier_fallback_btn.clicked.connect(
-            lambda: self.send_command({"fallback_mode": int(self.purifier_fallback_combo.currentData())}, force_cloud=True)
-        )
-        self.purifier_tds_btn.clicked.connect(
-            lambda: self.send_command({"tds_threshold": int(self.purifier_tds_spin.value())}, force_cloud=True)
-        )
-        self.purifier_idle_btn.clicked.connect(self.toggle_purifier_idle_sleep)
-
-        return panel
-
-    def _build_lock_panel(self) -> QWidget:
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
-
-        info_card, info_layout = self._make_card("Smart Lock Status (Read-Only)")
-        self.lock_info_label = QLabel("Lock status unavailable")
-        self.lock_info_label.setWordWrap(True)
-        info_layout.addWidget(self.lock_info_label)
-
-        pin_card, pin_layout = self._make_card("Temporary Guest PIN")
-        pin_row = QHBoxLayout()
-        pin_row.setSpacing(10)
-        self.lock_hours_label = QLabel("Validity (hours):")
-        self.lock_hours_spin = QSpinBox()
-        self.lock_hours_spin.setRange(1, 24)
-        self.lock_hours_spin.setValue(4)
-        self.lock_pin_btn = QPushButton("Generate Guest PIN")
-        self.lock_pin_btn.setObjectName("primary")
-        self.lock_copy_btn = QPushButton("Copy PIN")
-        self.lock_copy_btn.setEnabled(False)
-        pin_row.addWidget(self.lock_hours_label)
-        pin_row.addWidget(self.lock_hours_spin)
-        pin_row.addWidget(self.lock_pin_btn)
-        pin_row.addWidget(self.lock_copy_btn)
-        pin_row.addStretch(1)
-
-        self.lock_pin_result = QLabel("No PIN generated yet")
-        self.lock_pin_result.setStyleSheet("font-size: 16px; font-weight: 700; color: #7ef7d4;")
-        pin_layout.addLayout(pin_row)
-        pin_layout.addWidget(self.lock_pin_result)
-
-        layout.addWidget(info_card)
-        layout.addWidget(pin_card)
-
-        self.lock_pin_btn.clicked.connect(self.generate_lock_pin)
-        self.lock_copy_btn.clicked.connect(self._copy_lock_pin)
-
-        return panel
-
     def _on_brightness_preview(self, value: int) -> None:
         self.brightness_value.setText(f"{value}%")
 
@@ -1474,39 +1325,24 @@ class AtombergWindow(QMainWindow):
             if isinstance(entry, dict) and entry.get("command")
         }
 
-    def _device_type_for(self, device: Optional[Dict[str, Any]]) -> str:
-        if not device:
-            return "fan"
+    @staticmethod
+    def _is_fan_device(device: Dict[str, Any]) -> bool:
         dtype = device.get("device_type")
         if isinstance(dtype, str) and dtype:
-            return dtype
-        series = str(device.get("series", ""))
-        if series.startswith("W"):
-            return "water_purifier"
-        if series in {"G1", "smart_lock_black"}:
-            return "lock"
-        return "fan"
-
-    def _selected_device_type(self) -> str:
-        return self._device_type_for(self.selected_device)
+            return dtype == "fan"
+        series = str(device.get("series", "")).upper()
+        return series.startswith(("R", "I", "M", "S", "K", "O"))
 
     def _selected_device_id(self) -> str:
         if not self.selected_device or not self.selected_device.get("device_id"):
-            raise RuntimeError("No device selected")
+            raise RuntimeError("No fan selected")
         return str(self.selected_device["device_id"])
 
-    def _summarize_device_state(self, device: Dict[str, Any], state: Dict[str, Any]) -> str:
-        dtype = self._device_type_for(device)
+    def _summarize_fan_state(self, state: Dict[str, Any]) -> str:
         if not state:
             return "No state"
         if state.get("is_online") is False:
             return "Offline"
-        if dtype == "water_purifier":
-            tds = state.get("tank_tds")
-            return f"TDS {tds} ppm" if tds is not None else f"Mode {state.get('mode', '-')}"
-        if dtype == "lock":
-            bat = state.get("battery")
-            return f"Battery {bat}%" if bat is not None else "Lock"
         power = bool(state.get("power", False))
         speed = int(state.get("last_recorded_speed", 1) or 1)
         return f"On · Speed {speed}" if power else f"Off · Speed {speed}"
@@ -1532,7 +1368,7 @@ class AtombergWindow(QMainWindow):
             self.filtered_devices.append(device)
             state = self.states_by_id.get(dev_id, {})
             is_online = state.get("is_online") if isinstance(state.get("is_online"), bool) else None
-            has_lan = bool(self.client.get_local_ip(dev_id)) if self._device_type_for(device) == "fan" else False
+            has_lan = bool(self.client.get_local_ip(dev_id))
 
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, device)
@@ -1541,7 +1377,7 @@ class AtombergWindow(QMainWindow):
                 name=name,
                 room=room,
                 series=series,
-                summary=self._summarize_device_state(device, state),
+                summary=self._summarize_fan_state(state),
                 is_online=is_online,
                 has_lan=has_lan,
             )
@@ -1568,9 +1404,9 @@ class AtombergWindow(QMainWindow):
         lan_count = sum(
             1
             for d in self.devices
-            if self._device_type_for(d) == "fan" and self.client.get_local_ip(str(d.get("device_id", "")))
+            if self.client.get_local_ip(str(d.get("device_id", "")))
         )
-        self.sidebar_footer.setText(f"{len(self.devices)} device(s) · {lan_count} LAN ready")
+        self.sidebar_footer.setText(f"{len(self.devices)} fan(s) · {lan_count} LAN ready")
 
     def _refresh_sidebar_cards_in_place(self) -> None:
         lan_count = 0
@@ -1583,18 +1419,18 @@ class AtombergWindow(QMainWindow):
             dev_id = str(device.get("device_id", ""))
             state = self.states_by_id.get(dev_id, {})
             is_online = state.get("is_online") if isinstance(state.get("is_online"), bool) else None
-            has_lan = bool(self.client.get_local_ip(dev_id)) if self._device_type_for(device) == "fan" else False
+            has_lan = bool(self.client.get_local_ip(dev_id))
             if has_lan:
                 lan_count += 1
             card.update_content(
-                name=str(device.get("name") or dev_id or "Unnamed Device"),
+                name=str(device.get("name") or dev_id or "Unnamed Fan"),
                 room=str(device.get("room") or "Unknown Room"),
                 series=str(device.get("series") or "?"),
-                summary=self._summarize_device_state(device, state),
+                summary=self._summarize_fan_state(state),
                 is_online=is_online,
                 has_lan=has_lan,
             )
-        self.sidebar_footer.setText(f"{len(self.devices)} device(s) · {lan_count} LAN ready")
+        self.sidebar_footer.setText(f"{len(self.devices)} fan(s) · {lan_count} LAN ready")
 
     def _on_device_row_changed(self, row: int) -> None:
         if row < 0 or row >= self.device_list.count():
@@ -1636,31 +1472,6 @@ class AtombergWindow(QMainWindow):
         self._on_device_row_changed(self.device_list.currentRow())
 
     def _configure_controls_for_device(self) -> None:
-        dtype = self._selected_device_type()
-        if dtype == "water_purifier":
-            self.power_btn.setVisible(False)
-            self.transport_label.setVisible(False)
-            self.transport_combo.setVisible(False)
-            self.device_controls_stack.setCurrentWidget(self.purifier_panel)
-            return
-        if dtype == "lock":
-            self.power_btn.setVisible(False)
-            self.transport_label.setVisible(False)
-            self.transport_combo.setVisible(False)
-            self.device_controls_stack.setCurrentWidget(self.lock_panel)
-            is_sl1 = str((self.selected_device or {}).get("series", "")) == "smart_lock_black"
-            self.lock_hours_label.setVisible(is_sl1)
-            self.lock_hours_spin.setVisible(is_sl1)
-            self.lock_pin_result.setText("No PIN generated yet")
-            self.lock_copy_btn.setEnabled(False)
-            self._last_generated_otp = ""
-            return
-
-        self.power_btn.setVisible(True)
-        self.transport_label.setVisible(True)
-        self.transport_combo.setVisible(True)
-        self.device_controls_stack.setCurrentWidget(self.fan_panel)
-
         supported = self._supported_command_names()
         has_speed_delta = not supported or "speedDelta" in supported
         has_brightness = "brightness" in supported
@@ -1677,13 +1488,6 @@ class AtombergWindow(QMainWindow):
     def _update_transport_pill(self) -> None:
         if not self.selected_device:
             return
-        dtype = self._selected_device_type()
-        if dtype != "fan":
-            self.transport_pill.setText("Cloud API")
-            self.transport_pill.setObjectName("pill")
-            self._repolish(self.transport_pill)
-            return
-
         dev_id = str(self.selected_device.get("device_id", ""))
         local_ip = self.client.get_local_ip(dev_id)
         mode = str(self.transport_combo.currentData() or "auto")
@@ -1724,7 +1528,6 @@ class AtombergWindow(QMainWindow):
 
     def _apply_state_to_controls(self, state: Dict[str, Any]) -> None:
         self.current_state = dict(state)
-        dtype = self._selected_device_type()
         is_online = state.get("is_online")
 
         if is_online is True:
@@ -1737,49 +1540,6 @@ class AtombergWindow(QMainWindow):
             self.online_pill.setText("● Unknown")
             self.online_pill.setObjectName("pill")
         self._repolish(self.online_pill)
-
-        if dtype == "water_purifier":
-            mode = state.get("mode")
-            fallback = state.get("fallback_mode")
-            idle_sleep = int(state.get("idle_sleep", 0) or 0)
-            tds_threshold = state.get("tds_threshold")
-            input_tds = state.get("input_tds")
-            tank_tds = state.get("tank_tds")
-            choke = state.get("choking_faults") or {}
-            sys_fault = state.get("system_faults") or {}
-            choke_ok = "Healthy" if choke.get("healthy", True) else ", ".join(choke.get("codes", []))
-            sys_ok = "Healthy" if sys_fault.get("healthy", True) else ", ".join(sys_fault.get("codes", []))
-
-            self.purifier_telemetry_label.setText(
-                f"Input TDS: {input_tds if input_tds is not None else '-'} ppm   ·   "
-                f"Tank TDS: {tank_tds if tank_tds is not None else '-'} ppm\n"
-                f"Choking: {choke_ok}   ·   System: {sys_ok}"
-            )
-            if mode is not None and int(mode) in self.purifier_mode_buttons:
-                self.purifier_mode_buttons[int(mode)].setChecked(True)
-            if fallback is not None:
-                idx = self.purifier_fallback_combo.findData(int(fallback))
-                if idx >= 0:
-                    self.purifier_fallback_combo.setCurrentIndex(idx)
-            if isinstance(tds_threshold, (int, float)):
-                self.purifier_tds_spin.setValue(max(100, min(300, int(tds_threshold))))
-            self.purifier_idle_btn.setChecked(bool(idle_sleep))
-            self.purifier_idle_btn.setText(f"Idle Sleep: {'ON' if idle_sleep else 'OFF'}")
-            return
-
-        if dtype == "lock":
-            battery = state.get("battery")
-            unlocks = state.get("n_unlocks")
-            fw = state.get("esp_fw_version")
-            settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
-            settings_parts = [f"{k}: {v}" for k, v in settings.items()]
-            self.lock_info_label.setText(
-                f"Battery: {f'{battery}%' if battery is not None else '-'}   ·   "
-                f"Total Unlocks: {unlocks if unlocks is not None else '-'}   ·   "
-                f"Firmware: {fw or '-'}\n"
-                + ("Settings: " + ", ".join(settings_parts) if settings_parts else "No settings reported")
-            )
-            return
 
         power = bool(state.get("power", False))
         speed = max(1, min(6, int(state.get("last_recorded_speed", 1) or 1)))
@@ -1820,9 +1580,6 @@ class AtombergWindow(QMainWindow):
             self.color_buttons[color].setChecked(True)
 
     def _apply_analytics_pill(self, row: Optional[Dict[str, Any]]) -> None:
-        if self._selected_device_type() == "lock":
-            self.analytics_pill.setText("No lock analytics")
-            return
         if not row:
             self.analytics_pill.setText("Usage: Click 'Load Usage'")
             return
@@ -1832,12 +1589,6 @@ class AtombergWindow(QMainWindow):
             kwh_txt = f"{kwh:.1f} kWh" if isinstance(kwh, (int, float)) else "-"
             hrs_txt = f"{hrs:,.0f}h" if isinstance(hrs, (int, float)) else "-"
             self.analytics_pill.setText(f"{kwh_txt} · {hrs_txt}")
-        elif "water_saved_liters" in row or "uv_runtime_hours" in row:
-            liters = row.get("water_saved_liters")
-            uv = row.get("uv_runtime_hours")
-            l_txt = f"{liters:.0f}L saved" if isinstance(liters, (int, float)) else "-"
-            uv_txt = f"{uv:.0f}h UV" if isinstance(uv, (int, float)) else "-"
-            self.analytics_pill.setText(f"{l_txt} · {uv_txt}")
         else:
             self.analytics_pill.setText("Usage: N/A")
 
@@ -1847,7 +1598,11 @@ class AtombergWindow(QMainWindow):
         def _fetch_all() -> tuple[list[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
             dev_res = self.client.list_devices()
             raw_list = dev_res.get("message", {}).get("devices_list", [])
-            devices = [d for d in raw_list if isinstance(d, dict)] if isinstance(raw_list, list) else []
+            devices = (
+                [d for d in raw_list if isinstance(d, dict) and self._is_fan_device(d)]
+                if isinstance(raw_list, list)
+                else []
+            )
 
             states: Dict[str, Dict[str, Any]] = {}
             try:
@@ -1866,10 +1621,10 @@ class AtombergWindow(QMainWindow):
             self.devices = devices
             self.states_by_id.update(states)
             self._render_device_list()
-            self.status.showMessage(f"Loaded {len(self.devices)} device(s)", 3500)
+            self.status.showMessage(f"Loaded {len(self.devices)} fan(s)", 3500)
 
         self._run_async(
-            "Refreshing devices & states...",
+            "Refreshing fans & states...",
             _fetch_all,
             _on_ok,
             on_done=lambda: self.refresh_devices_btn.setEnabled(True),
@@ -1919,8 +1674,6 @@ class AtombergWindow(QMainWindow):
         """Sync live LAN availability and UDP state broadcasts into the UI."""
         changed_state = False
         for device in self.devices:
-            if self._device_type_for(device) != "fan":
-                continue
             dev_id = str(device.get("device_id", ""))
             udp_state = self.client.get_udp_state(dev_id)
             if udp_state:
@@ -1938,12 +1691,11 @@ class AtombergWindow(QMainWindow):
         if changed_state:
             self.status.showMessage("Live state synced from LAN UDP", 2000)
 
-    def send_command(self, command: Dict[str, Any], force_cloud: bool = False) -> None:
+    def send_command(self, command: Dict[str, Any]) -> None:
         if not self.selected_device:
             return
         device_id = self._selected_device_id()
-        allow_udp = not force_cloud and self._selected_device_type() == "fan"
-        transport = "cloud" if not allow_udp else str(self.transport_combo.currentData() or "auto")
+        transport = str(self.transport_combo.currentData() or "auto")
 
         # Apply optimistic state immediately for snappy UX.
         base_state = dict(self.states_by_id.get(device_id) or self.current_state)
@@ -1970,8 +1722,6 @@ class AtombergWindow(QMainWindow):
                 updated_state["rev_mode"] = bool(value)
             elif key == "buzzer_status":
                 updated_state["buzzer_status"] = bool(value)
-            elif key in {"mode", "fallback_mode", "idle_sleep", "tds_threshold"}:
-                updated_state[key] = int(value)
         updated_state["ts_epoch_seconds"] = int(time.time())
 
         self.states_by_id[device_id] = updated_state
@@ -1992,47 +1742,9 @@ class AtombergWindow(QMainWindow):
                 device_id,
                 command,
                 transport=transport,
-                allow_udp=allow_udp,
             ),
             _on_ok,
         )
-
-    def generate_lock_pin(self) -> None:
-        if not self.selected_device:
-            return
-        device_id = self._selected_device_id()
-        series = str(self.selected_device.get("series", ""))
-        start_time: Optional[int] = None
-        end_time: Optional[int] = None
-        if series == "smart_lock_black":
-            start_time = int(time.time())
-            end_time = start_time + int(self.lock_hours_spin.value()) * 3600
-
-        def _on_ok(result: Dict[str, Any]) -> None:
-            data = result.get("message", {}).get("data", {})
-            if isinstance(data, dict) and data.get("otp"):
-                otp = str(data.get("otp"))
-                start_ts = data.get("validStartTime")
-                end_ts = data.get("validEndTime")
-                self._last_generated_otp = otp
-                self.lock_copy_btn.setEnabled(True)
-                self.lock_pin_result.setText(f"PIN: {otp}   (valid {start_ts} -> {end_ts})")
-            else:
-                self.lock_pin_result.setText(json.dumps(result.get("message", {})))
-
-        self._run_async(
-            "Generating guest PIN...",
-            lambda: self.client.get_lock_dynamic_pin(device_id, start_time=start_time, end_time=end_time),
-            _on_ok,
-        )
-
-    def _copy_lock_pin(self) -> None:
-        if not self._last_generated_otp:
-            return
-        clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(self._last_generated_otp)
-            self.status.showMessage("Guest PIN copied to clipboard", 2500)
 
     def toggle_sleep(self) -> None:
         enabled = not bool(self.current_state.get("sleep_mode", False))
@@ -2054,10 +1766,6 @@ class AtombergWindow(QMainWindow):
         enabled = not bool(self.current_state.get("buzzer_status", False))
         self.send_command({"buzzer_status": enabled})
 
-    def toggle_purifier_idle_sleep(self) -> None:
-        enabled = 0 if int(self.current_state.get("idle_sleep", 0) or 0) else 1
-        self.send_command({"idle_sleep": enabled}, force_cloud=True)
-
     def closeEvent(self, event: Any) -> None:
         self._udp_timer.stop()
         for worker in list(self._active_workers):
@@ -2078,7 +1786,7 @@ def build_client() -> AtombergClient:
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Atomberg device controller (v2 API + local UDP)")
+    parser = argparse.ArgumentParser(description="Atomberg smart fan controller (v2 API + local UDP)")
     parser.add_argument(
         "--cloud",
         action="store_true",
@@ -2148,12 +1856,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
     color.add_argument("device_id", help="Device ID")
     color.add_argument("mode", choices=["warm", "cool", "daylight"], help="Light colour")
 
-    pin = sub.add_parser("pin", help="Generate temporary guest PIN for a smart lock")
-    pin.add_argument("device_id", help="Lock Device ID")
-    pin.add_argument("--start", type=int, default=None, help="Start UTC epoch seconds (Azhero/SL1)")
-    pin.add_argument("--end", type=int, default=None, help="End UTC epoch seconds (Azhero/SL1)")
-    pin.add_argument("--hours", type=int, default=None, help="Validity duration in hours from now (Azhero/SL1)")
-
     raw = sub.add_parser("raw", parents=[cloud_parent], help="Send raw command JSON")
     raw.add_argument("device_id", help="Device ID")
     raw.add_argument(
@@ -2178,13 +1880,6 @@ def run_cli(args: argparse.Namespace, client: AtombergClient) -> int:
         out = client.get_device_state(args.device_id)
     elif args.cmd == "analytics":
         out = client.get_device_analytics(args.device_id)
-    elif args.cmd == "pin":
-        start_time = args.start
-        end_time = args.end
-        if args.hours is not None and start_time is None and end_time is None:
-            start_time = int(time.time())
-            end_time = start_time + args.hours * 3600
-        out = client.get_lock_dynamic_pin(args.device_id, start_time=start_time, end_time=end_time)
     elif args.cmd == "on":
         out = _dispatch(args.device_id, {"power": True})
     elif args.cmd == "off":
