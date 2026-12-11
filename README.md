@@ -6,9 +6,11 @@ This project uses the Atomberg developer API for account/device discovery and lo
 
 ## What This Project Does
 
-- Lists fans linked to your Atomberg account
-- Launches a desktop GUI to control fan power, speed, LED, sleep mode, and timer
-- Sends fan control commands locally over UDP for fast response
+- Uses the Atomberg Home Public API v2 (`https://api.developer.atomberg-iot.com/v2`)
+- Caches the 24-hour JWT access token locally and automatically refreshes it on expiry/401
+- Lists fans, water purifiers, and smart locks linked to your Atomberg account
+- Launches a desktop GUI tailored to each device type and its `supported_commands` (power, speed, LED, sleep mode, timer, brightness, light colour, reverse/buzzer, purifier modes, lock guest PINs, and usage analytics)
+- Sends fan control commands locally over UDP for fast response, with Cloud API (`POST /send_command`) support for off-LAN fans and water purifiers
 - Supports scriptable terminal usage through CLI commands
 - Supports encrypted credential packaging for distributable builds
 
@@ -27,7 +29,7 @@ This project uses the Atomberg developer API for account/device discovery and lo
 - Atomberg developer credentials:
     - `ATOMBERG_API_KEY`
     - `ATOMBERG_REFRESH_TOKEN`
-    - optional `ATOMBERG_BASE_URL` (defaults to `https://api.developer.atomberg-iot.com`)
+    - optional `ATOMBERG_BASE_URL` (defaults to `https://api.developer.atomberg-iot.com/v2`; legacy `/v1` or bare host URLs are automatically normalized to `/v2`)
 
 Install dependencies:
 
@@ -50,7 +52,7 @@ Accepted file formats:
 {
     "ATOMBERG_API_KEY": "your_api_key",
     "ATOMBERG_REFRESH_TOKEN": "your_refresh_token",
-    "ATOMBERG_BASE_URL": "https://api.developer.atomberg-iot.com"
+    "ATOMBERG_BASE_URL": "https://api.developer.atomberg-iot.com/v2"
 }
 ```
 
@@ -90,21 +92,30 @@ Available commands:
 
 - `devices`
 - `state <device_id|all>`
-- `on <device_id>`
-- `off <device_id>`
-- `speed <device_id> <1-6>`
-- `sleep <device_id> <on|off>`
-- `led <device_id> <on|off>`
-- `timer <device_id> <0|1|2|3|4>`
-- `raw <device_id> '<json_object>'`
+- `analytics <device_id|all>`
+- `on <device_id> [--cloud]`
+- `off <device_id> [--cloud]`
+- `speed <device_id> <1-6> [--cloud]`
+- `sleep <device_id> <on|off> [--cloud]`
+- `led <device_id> <on|off> [--cloud]`
+- `timer <device_id> <0|1|2|3|4> [--cloud]`
+- `brightness <device_id> <10-100> [--cloud]`
+- `color <device_id> <warm|cool|daylight> [--cloud]`
+- `pin <device_id> [--hours N | --start EPOCH --end EPOCH]`
+- `raw <device_id> '<json_object>' [--cloud]`
 
 Examples:
 
 ```bash
 python main.py devices
 python main.py state all
+python main.py analytics all
 python main.py speed YOUR_DEVICE_ID 5
+python main.py speed YOUR_DEVICE_ID 5 --cloud
 python main.py sleep YOUR_DEVICE_ID on
+python main.py brightness YOUR_DEVICE_ID 80 --cloud
+python main.py color YOUR_DEVICE_ID warm --cloud
+python main.py pin YOUR_LOCK_ID --hours 4
 python main.py raw YOUR_DEVICE_ID '{"power": true, "speed": 3}'
 ```
 
@@ -112,17 +123,14 @@ python main.py raw YOUR_DEVICE_ID '{"power": true, "speed": 3}'
 
 The desktop app has two screens:
 
-- Device selection screen: loads your account devices and shows online/offline status
-- Control screen: sends local commands and updates UI state optimistically
+- Device selection screen: loads your account devices (`fan`, `water_purifier`, `lock`) and shows online/offline status
+- Control screen: adapts to the selected device type and its `supported_commands`, with on-demand usage analytics
 
 Controls available in GUI:
 
-- Power toggle
-- Speed slider (1 to 6)
-- Sleep toggle
-- LED toggle
-- Timer set (0 to 4)
-- Manual state refresh
+- Fans: Power, Speed (1 to 6), Sleep, LED, Timer (0 to 4), plus Brightness (10-100%), Light Colour, Reverse Mode, and Buzzer when supported by the fan series; local UDP by default with optional Cloud API toggle
+- Water Purifiers: Mode, Fallback Mode, TDS Threshold, Idle Sleep, plus TDS/fault telemetry via Cloud API
+- Smart Locks: Read-only lock telemetry and temporary Guest PIN generation
 
 ## Networking Notes
 

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
+import os
 import re
 import socket
 import sys
@@ -9,18 +12,18 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
-import base64
-import os
-from cryptography.fernet import Fernet
 
+from cryptography.fernet import Fernet
 import requests
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -30,6 +33,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QStatusBar,
     QVBoxLayout,
@@ -63,7 +67,6 @@ def load_env(env_path: Path) -> Dict[str, str]:
     try:
         machine_id = os.name + sys.platform
         key_material = machine_id.encode() + b'hangman_secure_key'
-        import hashlib
         key_hash = hashlib.sha256(key_material).digest()
         key = base64.urlsafe_b64encode(key_hash[:32])
 
@@ -96,13 +99,29 @@ def load_env(env_path: Path) -> Dict[str, str]:
     return {}
 
 
+DEFAULT_BASE_URL = "https://api.developer.atomberg-iot.com/v2"
+
+
+def normalize_base_url(base_url: str) -> str:
+    cleaned = (base_url or DEFAULT_BASE_URL).strip().rstrip("/")
+    if cleaned in {
+        "https://api.developer.atomberg-iot.com",
+        "https://api.developer.atomberg-iot.com/v1",
+    }:
+        return DEFAULT_BASE_URL
+    return cleaned
+
+
 class AtombergClient:
-    def __init__(self, api_key: str, refresh_token: str, base_url: str) -> None:
+    def __init__(self, api_key: str, refresh_token: str, base_url: str = DEFAULT_BASE_URL) -> None:
         self.api_key = api_key
         self.refresh_token = refresh_token
-        self.base_url = base_url.rstrip("/")
+        self.base_url = normalize_base_url(base_url)
         self._access_token: Optional[str] = None
+        self._token_lock = threading.Lock()
         self._beacon_map: Dict[str, Dict[str, Any]] = {}
+        self._udp_states: Dict[str, Dict[str, Any]] = {}
+        self._seen_message_ids: set[str] = set()
         self._beacon_lock = threading.Lock()
         self._listener_started = False
         self._listener_port = 5625
@@ -112,6 +131,95 @@ class AtombergClient:
     @staticmethod
     def _normalize_device_id(value: str) -> str:
         return "".join(ch for ch in value.lower() if ch.isalnum())
+
+    @staticmethod
+    def _extract_jwt_expiry(token: str) -> Optional[int]:
+        parts = token.split(".")
+        if len(parts) < 2:
+            return None
+        try:
+            payload_b64 = parts[1] + ("=" * (-len(parts[1]) % 4))
+            claims = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+            exp = claims.get("exp")
+            return int(exp) if isinstance(exp, (int, float)) else None
+        except Exception:
+            return None
+
+    def _token_cache_path(self) -> Path:
+        digest = hashlib.sha256(f"{self.base_url}:{self.api_key}".encode("utf-8")).hexdigest()[:16]
+        return Path.home() / ".cache" / "atomberg_control" / f"token_{digest}.json"
+
+    def _load_cached_token(self) -> Optional[str]:
+        cache_path = self._token_cache_path()
+        try:
+            if not cache_path.exists():
+                return None
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            token = data.get("access_token")
+            expires_at = float(data.get("expires_at", 0))
+            if isinstance(token, str) and token and expires_at > time.time() + 60:
+                return token
+        except Exception:
+            return None
+        return None
+
+    def _save_cached_token(self, token: str) -> None:
+        cache_path = self._token_cache_path()
+        expires_at = self._extract_jwt_expiry(token) or int(time.time() + 23 * 3600)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps({"access_token": token, "expires_at": expires_at}),
+                encoding="utf-8",
+            )
+            os.chmod(cache_path, 0o600)
+        except Exception:
+            pass
+
+    def _clear_cached_token(self) -> None:
+        self._access_token = None
+        cache_path = self._token_cache_path()
+        try:
+            if cache_path.exists():
+                cache_path.unlink()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _decode_udp_state_string(device_id: str, state_string: str) -> Optional[Dict[str, Any]]:
+        first_token = state_string.split(",", 1)[0].strip()
+        try:
+            value = int(first_token)
+        except ValueError:
+            return None
+
+        cool = bool(value & 0x08)
+        warm = bool(value & 0x8000)
+        color: Optional[str] = None
+        if cool and warm:
+            color = "daylight"
+        elif cool:
+            color = "cool"
+        elif warm:
+            color = "warm"
+
+        decoded: Dict[str, Any] = {
+            "device_id": device_id,
+            "power": bool(value & 0x10),
+            "led": bool(value & 0x20),
+            "sleep_mode": bool(value & 0x80),
+            "last_recorded_speed": max(1, min(6, (value & 0x07) or 1)),
+            "timer_hours": (value & 0x0F0000) >> 16,
+            "timer_time_elapsed_mins": ((value & 0xFF000000) >> 24) * 4,
+            "is_online": True,
+            "ts_epoch_seconds": int(time.time()),
+        }
+        brightness = (value & 0x7F00) >> 8
+        if brightness > 0:
+            decoded["last_recorded_brightness"] = brightness
+        if color:
+            decoded["last_recorded_color"] = color
+        return decoded
 
     def start_udp_listener(self) -> None:
         if self._listener_started:
@@ -123,15 +231,19 @@ class AtombergClient:
     def _udp_listener_loop(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", self._listener_port))
+        try:
+            sock.bind(("0.0.0.0", self._listener_port))
+        except OSError:
+            sock.close()
+            return
         sock.settimeout(1.0)
 
         while True:
             try:
                 data, addr = sock.recvfrom(4096)
                 payload = data.decode(errors="ignore").strip()
-                # Atomberg beacons start with the 12-char device MAC (device_id).
-                if len(payload) >= 12:
+                if len(payload) <= 15 and len(payload) >= 12:
+                    # Atomberg v2 beacon packets are <= 15 chars: <12-char MAC><series>.
                     mac = self._normalize_device_id(payload[:12])
                     if mac:
                         with self._beacon_lock:
@@ -139,6 +251,32 @@ class AtombergClient:
                                 "ip": addr[0],
                                 "last_seen": time.time(),
                             }
+                elif len(payload) > 15:
+                    # Fan UDP state broadcasts are hex-encoded JSON payloads on port 5625.
+                    try:
+                        raw_json = bytes.fromhex(payload).decode("utf-8")
+                        packet = json.loads(raw_json)
+                    except Exception:
+                        packet = None
+                    if isinstance(packet, dict):
+                        raw_id = str(packet.get("device_id", ""))
+                        mac = self._normalize_device_id(raw_id)
+                        msg_id = str(packet.get("message_id", ""))
+                        state_str = packet.get("state_string")
+                        if mac:
+                            with self._beacon_lock:
+                                self._beacon_map[mac] = {
+                                    "ip": addr[0],
+                                    "last_seen": time.time(),
+                                }
+                                if isinstance(state_str, str) and (not msg_id or msg_id not in self._seen_message_ids):
+                                    if msg_id:
+                                        if len(self._seen_message_ids) > 512:
+                                            self._seen_message_ids.clear()
+                                        self._seen_message_ids.add(msg_id)
+                                    decoded = self._decode_udp_state_string(raw_id, state_str)
+                                    if decoded:
+                                        self._udp_states[mac] = decoded
             except socket.timeout:
                 pass
             except OSError:
@@ -162,6 +300,12 @@ class AtombergClient:
                 return None
             return str(info.get("ip"))
 
+    def get_udp_state(self, device_id: str) -> Optional[Dict[str, Any]]:
+        normalized = self._normalize_device_id(device_id)
+        with self._beacon_lock:
+            state = self._udp_states.get(normalized)
+            return dict(state) if state else None
+
     def send_local_command(self, device_id: str, command: Dict[str, Any]) -> Dict[str, Any]:
         self.start_udp_listener()
         target_ip = self.get_local_ip(device_id)
@@ -177,8 +321,8 @@ class AtombergClient:
 
         if target_ip is None:
             raise RuntimeError(
-                "Local fan IP not discovered yet. Ensure phone/laptop and fan are on the same LAN "
-                "and wait a few seconds for UDP beacons."
+                "Local fan IP not discovered yet. Ensure laptop and fan are on the same LAN "
+                "and wait a few seconds for UDP beacons, or switch to Cloud control."
             )
 
         payload = json.dumps(command).encode("utf-8")
@@ -196,26 +340,26 @@ class AtombergClient:
             "command": command,
         }
 
-    def _request(
+    def _send_http(
         self,
         method: str,
         path: str,
         *,
-        token: Optional[str] = None,
+        bearer_token: str,
         query: Optional[Dict[str, str]] = None,
         payload: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+    ) -> requests.Response:
         url = f"{self.base_url}{path}"
-
         headers = {
             "x-api-key": self.api_key,
+            "Authorization": f"Bearer {bearer_token}",
             "Accept": "application/json",
         }
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
 
         try:
-            response = requests.request(
+            return requests.request(
                 method=method,
                 url=url,
                 headers=headers,
@@ -226,55 +370,156 @@ class AtombergClient:
         except requests.RequestException as exc:
             raise RuntimeError(f"Network error: {exc}") from exc
 
+    @staticmethod
+    def _extract_error_message(response: requests.Response) -> str:
+        try:
+            body = response.json()
+            if isinstance(body, dict) and body.get("message"):
+                return str(body["message"])
+        except ValueError:
+            pass
+        return response.text
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: Optional[str] = None,
+        query: Optional[Dict[str, str]] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        uses_access_token = token is None
+        bearer = self.get_access_token() if uses_access_token else token
+        response = self._send_http(
+            method,
+            path,
+            bearer_token=bearer,
+            query=query,
+            payload=payload,
+        )
+
+        # Retry once if a cached 24h access token expired or was revoked.
+        if response.status_code == 401 and uses_access_token:
+            self._clear_cached_token()
+            bearer = self.get_access_token(force_refresh=True)
+            response = self._send_http(
+                method,
+                path,
+                bearer_token=bearer,
+                query=query,
+                payload=payload,
+            )
+
         if response.status_code >= 400:
-            raise RuntimeError(f"HTTP {response.status_code}: {response.text}")
+            err_msg = self._extract_error_message(response)
+            raise RuntimeError(f"HTTP {response.status_code}: {err_msg}")
 
         try:
-            return response.json()
+            data = response.json()
         except ValueError:
             raise RuntimeError(f"Non-JSON response: {response.text}")
 
-    def get_access_token(self) -> str:
-        if self._access_token:
-            return self._access_token
+        if isinstance(data, dict) and data.get("status") == "Error":
+            raise RuntimeError(str(data.get("message") or response.text))
+        return data
 
-        result = self._request(
-            "GET",
-            "/v1/get_access_token",
-            token=self.refresh_token,
-        )
-        token = (
-            result.get("message", {}).get("access_token")
-            if isinstance(result.get("message"), dict)
-            else None
-        )
-        if not token:
-            raise RuntimeError(f"Could not extract access token from response: {result}")
-        self._access_token = token
-        return token
+    def get_access_token(self, force_refresh: bool = False) -> str:
+        with self._token_lock:
+            if not force_refresh:
+                if self._access_token:
+                    exp = self._extract_jwt_expiry(self._access_token)
+                    if exp is None or exp > time.time() + 60:
+                        return self._access_token
+                    self._access_token = None
+
+                cached = self._load_cached_token()
+                if cached:
+                    self._access_token = cached
+                    return cached
+
+            result = self._request(
+                "GET",
+                "/get_access_token",
+                token=self.refresh_token,
+            )
+            token = (
+                result.get("message", {}).get("access_token")
+                if isinstance(result.get("message"), dict)
+                else None
+            )
+            if not token:
+                raise RuntimeError(f"Could not extract access token from response: {result}")
+            self._access_token = token
+            self._save_cached_token(token)
+            return token
 
     def list_devices(self) -> Dict[str, Any]:
         return self._request(
             "GET",
-            "/v1/get_list_of_devices",
-            token=self.get_access_token(),
+            "/get_list_of_devices",
         )
 
     def get_device_state(self, device_id: str) -> Dict[str, Any]:
         return self._request(
             "GET",
-            "/v1/get_device_state",
-            token=self.get_access_token(),
+            "/get_device_state",
+            query={"device_id": device_id},
+        )
+
+    def get_device_analytics(self, device_id: str) -> Dict[str, Any]:
+        return self._request(
+            "GET",
+            "/get_device_analytics",
             query={"device_id": device_id},
         )
 
     def send_command(self, device_id: str, command: Dict[str, Any]) -> Dict[str, Any]:
         return self._request(
             "POST",
-            "/v1/send_command",
-            token=self.get_access_token(),
+            "/send_command",
             payload={"device_id": device_id, "command": command},
         )
+
+    def get_lock_dynamic_pin(
+        self,
+        device_id: str,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"device_id": device_id}
+        if start_time is not None:
+            body["start_time"] = int(start_time)
+        if end_time is not None:
+            body["end_time"] = int(end_time)
+        return self._request(
+            "POST",
+            "/get_lock_dynamic_pin",
+            payload=body,
+        )
+
+
+PURIFIER_MODES = [
+    (0, "0 - RO Only"),
+    (1, "1 - Adaptive"),
+    (2, "2 - TasteTune (50-100 ppm)"),
+    (3, "3 - TasteTune (75-125 ppm)"),
+    (4, "4 - TasteTune (100-150 ppm)"),
+    (10, "10 - Vacay"),
+]
+PURIFIER_FALLBACK_MODES = [
+    (0, "0 - RO Only"),
+    (2, "2 - TasteTune (50-100 ppm)"),
+    (3, "3 - TasteTune (75-125 ppm)"),
+    (4, "4 - TasteTune (100-150 ppm)"),
+]
+TIMER_OPTIONS = [
+    (0, "0 (Off)"),
+    (1, "1 (1h)"),
+    (2, "2 (2h)"),
+    (3, "3 (3h)"),
+    (4, "4 (6h)"),
+]
 
 
 class AtombergWindow(QMainWindow):
@@ -284,9 +529,10 @@ class AtombergWindow(QMainWindow):
         self.devices: list[Dict[str, Any]] = []
         self.selected_device: Optional[Dict[str, Any]] = None
         self.current_state: Dict[str, Any] = {}
+        self.analytics_cache: Dict[str, Dict[str, Any]] = {}
 
         self.setWindowTitle("Atomberg Home Controller")
-        self.resize(1000, 680)
+        self.resize(1020, 740)
 
         self._apply_styles()
 
@@ -300,7 +546,7 @@ class AtombergWindow(QMainWindow):
 
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.showMessage("Loading your fans...")
+        self.status.showMessage("Loading your devices...")
         self.client.start_udp_listener()
 
         self.load_devices()
@@ -401,6 +647,10 @@ class AtombergWindow(QMainWindow):
                 padding: 6px;
                 min-height: 20px;
             }
+            QCheckBox {
+                spacing: 8px;
+                color: #b7c8ec;
+            }
             QSlider::groove:horizontal {
                 border: 1px solid #35558f;
                 background: #182645;
@@ -428,9 +678,9 @@ class AtombergWindow(QMainWindow):
         layout.setContentsMargins(28, 24, 28, 24)
         layout.setSpacing(16)
 
-        title = QLabel("Choose A Fan")
+        title = QLabel("Choose A Device")
         title.setObjectName("title")
-        subtitle = QLabel("Your devices are loaded on launch. Pick one to open live controls.")
+        subtitle = QLabel("Atomberg v2 devices are loaded on launch. Pick one to open live controls.")
         subtitle.setObjectName("subtitle")
 
         card = QFrame()
@@ -440,7 +690,7 @@ class AtombergWindow(QMainWindow):
         card_layout.setSpacing(12)
 
         self.device_list = QListWidget()
-        self.device_list.itemDoubleClicked.connect(self.open_selected_fan)
+        self.device_list.itemDoubleClicked.connect(self.open_selected_device)
 
         actions = QHBoxLayout()
         self.refresh_devices_btn = QPushButton("Refresh Devices")
@@ -461,7 +711,7 @@ class AtombergWindow(QMainWindow):
 
         self.device_list.itemSelectionChanged.connect(self._on_device_selection_changed)
         self.refresh_devices_btn.clicked.connect(self.load_devices)
-        self.open_controls_btn.clicked.connect(self.open_selected_fan)
+        self.open_controls_btn.clicked.connect(self.open_selected_device)
 
         return page
 
@@ -476,32 +726,68 @@ class AtombergWindow(QMainWindow):
         head_layout = QHBoxLayout(head)
         head_layout.setContentsMargins(16, 14, 16, 14)
 
-        self.selected_fan_label = QLabel("No fan selected")
-        self.selected_fan_label.setObjectName("title")
-        self.selected_fan_label.setStyleSheet("font-size: 28px;")
-        self.selected_fan_state = QLabel("State unknown")
-        self.selected_fan_state.setObjectName("subtitle")
+        self.selected_device_label = QLabel("No device selected")
+        self.selected_device_label.setObjectName("title")
+        self.selected_device_label.setStyleSheet("font-size: 28px;")
+        self.selected_device_state = QLabel("State unknown")
+        self.selected_device_state.setObjectName("subtitle")
+        self.analytics_label = QLabel("Usage: click 'Load Analytics' to fetch")
+        self.analytics_label.setObjectName("subtitle")
 
         head_left = QVBoxLayout()
-        head_left.addWidget(self.selected_fan_label)
-        head_left.addWidget(self.selected_fan_state)
+        head_left.addWidget(self.selected_device_label)
+        head_left.addWidget(self.selected_device_state)
+        head_left.addWidget(self.analytics_label)
 
-        self.back_btn = QPushButton("Back To Fans")
+        self.back_btn = QPushButton("Back To Devices")
         self.back_btn.setObjectName("ghost")
         self.refresh_state_btn = QPushButton("Refresh State")
+        self.load_analytics_btn = QPushButton("Load Analytics")
 
         right_buttons = QVBoxLayout()
         right_buttons.addWidget(self.refresh_state_btn)
+        right_buttons.addWidget(self.load_analytics_btn)
         right_buttons.addWidget(self.back_btn)
 
         head_layout.addLayout(head_left, 1)
         head_layout.addLayout(right_buttons)
 
+        self.device_controls_stack = QStackedWidget()
+        self.fan_panel = self._build_fan_panel()
+        self.purifier_panel = self._build_purifier_panel()
+        self.lock_panel = self._build_lock_panel()
+        self.device_controls_stack.addWidget(self.fan_panel)
+        self.device_controls_stack.addWidget(self.purifier_panel)
+        self.device_controls_stack.addWidget(self.lock_panel)
+
+        layout.addWidget(head)
+        layout.addWidget(self.device_controls_stack)
+        layout.addStretch(1)
+
+        self.back_btn.clicked.connect(self.go_to_selection)
+        self.refresh_state_btn.clicked.connect(self.refresh_selected_state)
+        self.load_analytics_btn.clicked.connect(self.load_analytics)
+
+        return page
+
+    def _build_fan_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
         quick = QGroupBox("Quick Actions")
         quick_layout = QHBoxLayout(quick)
         self.power_btn = QPushButton("Turn Power ON")
         self.power_btn.setObjectName("primary")
+        self.rev_btn = QPushButton("Reverse Mode: OFF")
+        self.buzzer_btn = QPushButton("Buzzer: OFF")
+        self.cloud_checkbox = QCheckBox("Use Cloud API (fallback when off LAN)")
         quick_layout.addWidget(self.power_btn)
+        quick_layout.addWidget(self.rev_btn)
+        quick_layout.addWidget(self.buzzer_btn)
+        quick_layout.addStretch(1)
+        quick_layout.addWidget(self.cloud_checkbox)
 
         speed_box = QGroupBox("Speed")
         speed_layout = QHBoxLayout(speed_box)
@@ -520,22 +806,41 @@ class AtombergWindow(QMainWindow):
         self.sleep_btn = QPushButton("Turn Sleep ON")
         self.led_btn = QPushButton("Turn LED ON")
         self.timer_combo = QComboBox()
-        self.timer_combo.addItems(["0", "1", "2", "3", "4"])
+        for value, label in TIMER_OPTIONS:
+            self.timer_combo.addItem(label, value)
         self.timer_apply_btn = QPushButton("Set Timer (Current: 0h)")
         mode_layout.addWidget(self.sleep_btn)
         mode_layout.addWidget(self.led_btn)
         mode_layout.addWidget(self.timer_combo)
         mode_layout.addWidget(self.timer_apply_btn)
 
-        layout.addWidget(head)
+        self.light_box = QGroupBox("Light Brightness & Colour")
+        light_layout = QGridLayout(self.light_box)
+        self.brightness_slider = QSlider(Qt.Orientation.Horizontal)
+        self.brightness_slider.setMinimum(10)
+        self.brightness_slider.setMaximum(100)
+        self.brightness_slider.setValue(50)
+        self.brightness_value = QLabel("50%")
+        self.brightness_apply_btn = QPushButton("Set Brightness To 50%")
+        self.color_combo = QComboBox()
+        self.color_combo.addItems(["warm", "cool", "daylight"])
+        self.color_apply_btn = QPushButton("Set Colour")
+        light_layout.addWidget(QLabel("Brightness:"), 0, 0)
+        light_layout.addWidget(self.brightness_slider, 0, 1)
+        light_layout.addWidget(self.brightness_value, 0, 2)
+        light_layout.addWidget(self.brightness_apply_btn, 0, 3)
+        light_layout.addWidget(QLabel("Light Colour:"), 1, 0)
+        light_layout.addWidget(self.color_combo, 1, 1, 1, 2)
+        light_layout.addWidget(self.color_apply_btn, 1, 3)
+
         layout.addWidget(quick)
         layout.addWidget(speed_box)
         layout.addWidget(mode_box)
-        layout.addStretch(1)
+        layout.addWidget(self.light_box)
 
-        self.back_btn.clicked.connect(self.go_to_selection)
-        self.refresh_state_btn.clicked.connect(self.refresh_selected_state)
         self.power_btn.clicked.connect(self.toggle_power)
+        self.rev_btn.clicked.connect(self.toggle_reverse)
+        self.buzzer_btn.clicked.connect(self.toggle_buzzer)
         self.speed_slider.valueChanged.connect(self._on_speed_slider_changed)
         self.speed_apply_btn.clicked.connect(
             lambda: self.send_command({"speed": int(self.speed_slider.value())})
@@ -543,14 +848,116 @@ class AtombergWindow(QMainWindow):
         self.sleep_btn.clicked.connect(self.toggle_sleep)
         self.led_btn.clicked.connect(self.toggle_led)
         self.timer_apply_btn.clicked.connect(
-            lambda: self.send_command({"timer": int(self.timer_combo.currentText())})
+            lambda: self.send_command({"timer": int(self.timer_combo.currentData())})
+        )
+        self.brightness_slider.valueChanged.connect(self._on_brightness_slider_changed)
+        self.brightness_apply_btn.clicked.connect(
+            lambda: self.send_command({"brightness": int(self.brightness_slider.value())})
+        )
+        self.color_apply_btn.clicked.connect(
+            lambda: self.send_command({"light_mode": self.color_combo.currentText()})
         )
 
-        return page
+        return panel
+
+    def _build_purifier_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        telemetry_box = QGroupBox("Water Quality & Diagnostics")
+        telemetry_layout = QVBoxLayout(telemetry_box)
+        self.purifier_telemetry_label = QLabel("TDS & fault status unavailable")
+        telemetry_layout.addWidget(self.purifier_telemetry_label)
+
+        controls_box = QGroupBox("Purifier Controls (Cloud API)")
+        controls_layout = QGridLayout(controls_box)
+
+        self.purifier_mode_combo = QComboBox()
+        for value, label in PURIFIER_MODES:
+            self.purifier_mode_combo.addItem(label, value)
+        self.purifier_mode_btn = QPushButton("Set Mode")
+
+        self.purifier_fallback_combo = QComboBox()
+        for value, label in PURIFIER_FALLBACK_MODES:
+            self.purifier_fallback_combo.addItem(label, value)
+        self.purifier_fallback_btn = QPushButton("Set Fallback")
+
+        self.purifier_tds_spin = QSpinBox()
+        self.purifier_tds_spin.setRange(100, 300)
+        self.purifier_tds_spin.setValue(200)
+        self.purifier_tds_btn = QPushButton("Set TDS Threshold")
+
+        self.purifier_idle_btn = QPushButton("Turn Idle Sleep ON")
+
+        controls_layout.addWidget(QLabel("Purification Mode:"), 0, 0)
+        controls_layout.addWidget(self.purifier_mode_combo, 0, 1)
+        controls_layout.addWidget(self.purifier_mode_btn, 0, 2)
+        controls_layout.addWidget(QLabel("Fallback Mode:"), 1, 0)
+        controls_layout.addWidget(self.purifier_fallback_combo, 1, 1)
+        controls_layout.addWidget(self.purifier_fallback_btn, 1, 2)
+        controls_layout.addWidget(QLabel("TDS Threshold (ppm):"), 2, 0)
+        controls_layout.addWidget(self.purifier_tds_spin, 2, 1)
+        controls_layout.addWidget(self.purifier_tds_btn, 2, 2)
+        controls_layout.addWidget(self.purifier_idle_btn, 3, 0, 1, 3)
+
+        layout.addWidget(telemetry_box)
+        layout.addWidget(controls_box)
+
+        self.purifier_mode_btn.clicked.connect(
+            lambda: self.send_command({"mode": int(self.purifier_mode_combo.currentData())}, force_cloud=True)
+        )
+        self.purifier_fallback_btn.clicked.connect(
+            lambda: self.send_command({"fallback_mode": int(self.purifier_fallback_combo.currentData())}, force_cloud=True)
+        )
+        self.purifier_tds_btn.clicked.connect(
+            lambda: self.send_command({"tds_threshold": int(self.purifier_tds_spin.value())}, force_cloud=True)
+        )
+        self.purifier_idle_btn.clicked.connect(self.toggle_purifier_idle_sleep)
+
+        return panel
+
+    def _build_lock_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        info_box = QGroupBox("Smart Lock Status (Read-Only)")
+        info_layout = QVBoxLayout(info_box)
+        self.lock_info_label = QLabel("Lock status unavailable")
+        self.lock_info_label.setWordWrap(True)
+        info_layout.addWidget(self.lock_info_label)
+
+        pin_box = QGroupBox("Temporary Guest PIN")
+        pin_layout = QHBoxLayout(pin_box)
+        self.lock_hours_label = QLabel("Validity (hours):")
+        self.lock_hours_spin = QSpinBox()
+        self.lock_hours_spin.setRange(1, 24)
+        self.lock_hours_spin.setValue(4)
+        self.lock_pin_btn = QPushButton("Generate Guest PIN")
+        self.lock_pin_btn.setObjectName("primary")
+        self.lock_pin_result = QLabel("No PIN generated yet")
+        pin_layout.addWidget(self.lock_hours_label)
+        pin_layout.addWidget(self.lock_hours_spin)
+        pin_layout.addWidget(self.lock_pin_btn)
+        pin_layout.addWidget(self.lock_pin_result, 1)
+
+        layout.addWidget(info_box)
+        layout.addWidget(pin_box)
+
+        self.lock_pin_btn.clicked.connect(self.generate_lock_pin)
+
+        return panel
 
     def _on_speed_slider_changed(self, value: int) -> None:
         self.speed_value.setText(str(value))
         self.speed_apply_btn.setText(f"Set Speed To {value}")
+
+    def _on_brightness_slider_changed(self, value: int) -> None:
+        self.brightness_value.setText(f"{value}%")
+        self.brightness_apply_btn.setText(f"Set Brightness To {value}%")
 
     def _set_button_variant(self, button: QPushButton, variant: str) -> None:
         button.setObjectName(variant)
@@ -560,6 +967,61 @@ class AtombergWindow(QMainWindow):
 
     def _on_device_selection_changed(self) -> None:
         self.open_controls_btn.setEnabled(bool(self.device_list.selectedItems()))
+
+    def _supported_command_names(self) -> set[str]:
+        if not self.selected_device:
+            return set()
+        raw = self.selected_device.get("supported_commands")
+        if not isinstance(raw, list):
+            return set()
+        return {
+            str(entry["command"])
+            for entry in raw
+            if isinstance(entry, dict) and entry.get("command")
+        }
+
+    def _selected_device_type(self) -> str:
+        if not self.selected_device:
+            return "fan"
+        dtype = self.selected_device.get("device_type")
+        if isinstance(dtype, str) and dtype:
+            return dtype
+        series = str(self.selected_device.get("series", ""))
+        if series.startswith("W"):
+            return "water_purifier"
+        if series == "G1" or series == "smart_lock_black":
+            return "lock"
+        return "fan"
+
+    def _configure_controls_for_device(self) -> None:
+        dtype = self._selected_device_type()
+        if dtype == "water_purifier":
+            self.device_controls_stack.setCurrentWidget(self.purifier_panel)
+            self.load_analytics_btn.setEnabled(True)
+            return
+        if dtype == "lock":
+            self.device_controls_stack.setCurrentWidget(self.lock_panel)
+            is_sl1 = str((self.selected_device or {}).get("series", "")) == "smart_lock_black"
+            self.lock_hours_label.setVisible(is_sl1)
+            self.lock_hours_spin.setVisible(is_sl1)
+            self.lock_pin_result.setText("No PIN generated yet")
+            self.load_analytics_btn.setEnabled(False)
+            self.analytics_label.setText("Usage: Analytics are not available for smart locks")
+            return
+
+        self.device_controls_stack.setCurrentWidget(self.fan_panel)
+        self.load_analytics_btn.setEnabled(True)
+        supported = self._supported_command_names()
+        # Fallback to base commands if supported_commands was omitted.
+        has_brightness = "brightness" in supported
+        has_color = "light_mode" in supported
+        self.rev_btn.setVisible("rev_mode" in supported)
+        self.buzzer_btn.setVisible("buzzer_status" in supported)
+        self.light_box.setVisible(has_brightness or has_color)
+        self.brightness_slider.setEnabled(has_brightness)
+        self.brightness_apply_btn.setEnabled(has_brightness)
+        self.color_combo.setEnabled(has_color)
+        self.color_apply_btn.setEnabled(has_color)
 
     def _extract_device_state(self, response: Dict[str, Any], device_id: str) -> Dict[str, Any]:
         message = response.get("message")
@@ -578,34 +1040,128 @@ class AtombergWindow(QMainWindow):
 
     def _apply_state_to_controls(self, state: Dict[str, Any]) -> None:
         self.current_state = dict(state)
+        dtype = self._selected_device_type()
         is_online = bool(state.get("is_online", False))
+
+        if dtype == "water_purifier":
+            mode = state.get("mode")
+            fallback = state.get("fallback_mode")
+            idle_sleep = int(state.get("idle_sleep", 0) or 0)
+            tds_threshold = state.get("tds_threshold")
+            input_tds = state.get("input_tds")
+            tank_tds = state.get("tank_tds")
+            choke = state.get("choking_faults") or {}
+            sys_fault = state.get("system_faults") or {}
+            choke_ok = "Healthy" if choke.get("healthy", True) else ", ".join(choke.get("codes", []))
+            sys_ok = "Healthy" if sys_fault.get("healthy", True) else ", ".join(sys_fault.get("codes", []))
+
+            self.selected_device_state.setText(
+                f"Online: {'Yes' if is_online else 'No'}  |  Mode: {mode if mode is not None else '-'}"
+            )
+            self.purifier_telemetry_label.setText(
+                f"Input TDS: {input_tds if input_tds is not None else '-'} ppm  |  "
+                f"Tank TDS: {tank_tds if tank_tds is not None else '-'} ppm\n"
+                f"Choking faults: {choke_ok}  |  System faults: {sys_ok}"
+            )
+            if mode is not None:
+                idx = self.purifier_mode_combo.findData(int(mode))
+                if idx >= 0:
+                    self.purifier_mode_combo.setCurrentIndex(idx)
+            if fallback is not None:
+                idx = self.purifier_fallback_combo.findData(int(fallback))
+                if idx >= 0:
+                    self.purifier_fallback_combo.setCurrentIndex(idx)
+            if isinstance(tds_threshold, (int, float)):
+                self.purifier_tds_spin.setValue(max(100, min(300, int(tds_threshold))))
+            self.purifier_idle_btn.setText("Turn Idle Sleep OFF" if idle_sleep else "Turn Idle Sleep ON")
+            return
+
+        if dtype == "lock":
+            battery = state.get("battery")
+            unlocks = state.get("n_unlocks")
+            fw = state.get("esp_fw_version")
+            settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
+            self.selected_device_state.setText(
+                f"Online: {'Yes' if is_online else 'No'}  |  "
+                f"Battery: {f'{battery}%' if battery is not None else '-'}"
+            )
+            settings_parts = [f"{k}: {v}" for k, v in settings.items()]
+            self.lock_info_label.setText(
+                f"Unlocks: {unlocks if unlocks is not None else '-'}  |  "
+                f"Firmware: {fw or '-'}\n"
+                + ("Settings: " + ", ".join(settings_parts) if settings_parts else "No settings reported")
+            )
+            return
+
         power = bool(state.get("power", False))
         speed = int(state.get("last_recorded_speed", 1) or 1)
         sleep = bool(state.get("sleep_mode", False))
         led = bool(state.get("led", False))
         timer_hours = int(state.get("timer_hours", 0) or 0)
+        brightness = state.get("last_recorded_brightness")
+        color = state.get("last_recorded_color")
+        rev_mode = bool(state.get("rev_mode", False))
+        buzzer = bool(state.get("buzzer_status", False))
 
-        self.selected_fan_state.setText(
-            f"Online: {'Yes' if is_online else 'No'}  |  "
-            f"Power: {'On' if power else 'Off'}  |  "
-            f"Speed: {speed}"
-        )
+        summary = [
+            f"Online: {'Yes' if is_online else 'No'}",
+            f"Power: {'On' if power else 'Off'}",
+            f"Speed: {speed}",
+        ]
+        if brightness is not None:
+            summary.append(f"Brightness: {brightness}%")
+        if color:
+            summary.append(f"Colour: {color}")
+        self.selected_device_state.setText("  |  ".join(summary))
+
         self.speed_slider.setValue(max(1, min(6, speed)))
         self.power_btn.setText("Turn Power OFF" if power else "Turn Power ON")
         self._set_button_variant(self.power_btn, "danger" if power else "primary")
         self.sleep_btn.setText("Turn Sleep OFF" if sleep else "Turn Sleep ON")
         self.led_btn.setText("Turn LED OFF" if led else "Turn LED ON")
-        self.timer_combo.setCurrentText(str(timer_hours if timer_hours in [0, 1, 2, 3, 4] else 0))
-        self.timer_apply_btn.setText(f"Set Timer (Current: {timer_hours}h)")
+        self.rev_btn.setText(f"Reverse Mode: {'ON' if rev_mode else 'OFF'}")
+        self.buzzer_btn.setText(f"Buzzer: {'ON' if buzzer else 'OFF'}")
+
+        timer_idx = self.timer_combo.findData(timer_hours if timer_hours in [0, 1, 2, 3, 4] else 0)
+        if timer_idx >= 0:
+            self.timer_combo.setCurrentIndex(timer_idx)
+        timer_label = "6h" if timer_hours == 4 else f"{timer_hours}h"
+        self.timer_apply_btn.setText(f"Set Timer (Current: {timer_label})")
+
+        if isinstance(brightness, (int, float)):
+            self.brightness_slider.setValue(max(10, min(100, int(brightness))))
+        if isinstance(color, str):
+            color_idx = self.color_combo.findText(color)
+            if color_idx >= 0:
+                self.color_combo.setCurrentIndex(color_idx)
+
+    def _apply_analytics_label(self, row: Optional[Dict[str, Any]]) -> None:
+        if not row:
+            self.analytics_label.setText("Usage: No analytics reported for this device")
+            return
+        if "power_consumption" in row or "runtime" in row:
+            kwh = row.get("power_consumption")
+            hrs = row.get("runtime")
+            kwh_txt = f"{kwh:.2f} kWh" if isinstance(kwh, (int, float)) else "N/A"
+            hrs_txt = f"{hrs:.1f} h" if isinstance(hrs, (int, float)) else "N/A"
+            self.analytics_label.setText(f"Usage: {kwh_txt}  |  Runtime: {hrs_txt}")
+        elif "water_saved_liters" in row or "uv_runtime_hours" in row:
+            liters = row.get("water_saved_liters")
+            uv = row.get("uv_runtime_hours")
+            liters_txt = f"{liters:.1f} L saved" if isinstance(liters, (int, float)) else "N/A"
+            uv_txt = f"{uv:.1f} h UV" if isinstance(uv, (int, float)) else "N/A"
+            self.analytics_label.setText(f"Usage: {liters_txt}  |  {uv_txt}")
+        else:
+            self.analytics_label.setText("Usage: No analytics fields reported")
 
     def _selected_device_id(self) -> str:
         if not self.selected_device or not self.selected_device.get("device_id"):
-            raise RuntimeError("No fan selected")
+            raise RuntimeError("No device selected")
         return str(self.selected_device["device_id"])
 
     def _run_action(self, message: str, fn: Callable[[], Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         self.status.showMessage(message)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
         try:
             result = fn()
             self.status.showMessage("Done", 3000)
@@ -614,11 +1170,9 @@ class AtombergWindow(QMainWindow):
             self.status.showMessage("Request failed", 5000)
             QMessageBox.critical(self, "Request Failed", str(exc))
             return None
-        finally:
-            QApplication.restoreOverrideCursor()
 
     def load_devices(self) -> None:
-        result = self._run_action("Loading fans...", self.client.list_devices)
+        result = self._run_action("Loading devices...", self.client.list_devices)
         if result is None:
             return
 
@@ -645,10 +1199,12 @@ class AtombergWindow(QMainWindow):
 
         self.device_list.clear()
 
-        for fan in self.devices:
-            name = fan.get("name", "Unnamed Fan")
-            room = fan.get("room", "Unknown Room")
-            device_id = fan.get("device_id", "")
+        for device in self.devices:
+            name = device.get("name") or device.get("device_id") or "Unnamed Device"
+            room = device.get("room") or "Unknown Room"
+            series = device.get("series") or "?"
+            dtype = device.get("device_type") or "device"
+            device_id = device.get("device_id", "")
             is_online = online_by_id.get(device_id)
             if is_online is True:
                 status_label = "ONLINE"
@@ -656,9 +1212,9 @@ class AtombergWindow(QMainWindow):
                 status_label = "OFFLINE"
             else:
                 status_label = "UNKNOWN"
-            text = f"{name}  |  {room}  |  {status_label}"
+            text = f"{name}  |  {room}  |  {dtype} ({series})  |  {status_label}"
             item = QListWidgetItem(text)
-            item.setData(Qt.ItemDataRole.UserRole, fan)
+            item.setData(Qt.ItemDataRole.UserRole, device)
             if is_online is True:
                 item.setForeground(QColor("#93ffd9"))
             elif is_online is False:
@@ -668,24 +1224,31 @@ class AtombergWindow(QMainWindow):
         self.open_controls_btn.setEnabled(self.device_list.count() > 0)
         if self.device_list.count() > 0:
             self.device_list.setCurrentRow(0)
-        self.status.showMessage(f"Loaded {len(self.devices)} fan(s)", 4000)
+        self.status.showMessage(f"Loaded {len(self.devices)} device(s)", 4000)
 
-    def open_selected_fan(self) -> None:
+    def open_selected_device(self) -> None:
         item = self.device_list.currentItem()
         if item is None:
-            QMessageBox.information(self, "Select Fan", "Choose a fan to continue.")
+            QMessageBox.information(self, "Select Device", "Choose a device to continue.")
             return
 
-        fan = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(fan, dict):
-            QMessageBox.warning(self, "Selection Error", "Invalid fan selection.")
+        device = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(device, dict):
+            QMessageBox.warning(self, "Selection Error", "Invalid device selection.")
             return
 
-        self.selected_device = fan
-        fan_name = fan.get("name", "Unnamed Fan")
-        room = fan.get("room", "Unknown Room")
-        self.selected_fan_label.setText(f"{fan_name}")
-        self.selected_fan_state.setText(f"{room} | Loading latest state...")
+        self.selected_device = device
+        device_name = device.get("name") or device.get("device_id") or "Unnamed Device"
+        room = device.get("room") or "Unknown Room"
+        series = device.get("series") or "?"
+        self.selected_device_label.setText(f"{device_name} ({series})")
+        self.selected_device_state.setText(f"{room} | Loading latest state...")
+        self.analytics_label.setText("Usage: click 'Load Analytics' to fetch")
+        self._configure_controls_for_device()
+
+        cached_analytics = self.analytics_cache.get(str(device.get("device_id", "")))
+        if cached_analytics:
+            self._apply_analytics_label(cached_analytics)
 
         self.refresh_selected_state(switch_page=True)
 
@@ -703,19 +1266,43 @@ class AtombergWindow(QMainWindow):
         state = self._extract_device_state(result, device_id)
         self._apply_state_to_controls(state)
         local_ip = self.client.get_local_ip(device_id)
-        if local_ip:
+        if local_ip and self._selected_device_type() == "fan":
             self.status.showMessage(f"Local control ready: {local_ip}:{self.client._command_port}", 4000)
         if switch_page:
             self.stack.setCurrentWidget(self.control_page)
 
-    def send_command(self, command: Dict[str, Any]) -> None:
+    def load_analytics(self) -> None:
         if not self.selected_device:
             return
         device_id = self._selected_device_id()
         result = self._run_action(
-            "Sending local UDP command...",
-            lambda: self.client.send_local_command(device_id, command),
+            "Fetching usage analytics...",
+            lambda: self.client.get_device_analytics("all"),
         )
+        if result is None:
+            return
+        rows = result.get("message", {}).get("device_state", [])
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and row.get("device_id"):
+                    self.analytics_cache[str(row["device_id"])] = row
+        self._apply_analytics_label(self.analytics_cache.get(device_id))
+
+    def send_command(self, command: Dict[str, Any], force_cloud: bool = False) -> None:
+        if not self.selected_device:
+            return
+        device_id = self._selected_device_id()
+        use_cloud = force_cloud or self._selected_device_type() != "fan" or self.cloud_checkbox.isChecked()
+        if use_cloud:
+            result = self._run_action(
+                "Sending Cloud API command...",
+                lambda: self.client.send_command(device_id, command),
+            )
+        else:
+            result = self._run_action(
+                "Sending local UDP command...",
+                lambda: self.client.send_local_command(device_id, command),
+            )
         if result is None:
             return
 
@@ -732,11 +1319,48 @@ class AtombergWindow(QMainWindow):
                 updated_state["led"] = bool(value)
             elif key == "timer":
                 updated_state["timer_hours"] = int(value)
+            elif key == "brightness":
+                updated_state["last_recorded_brightness"] = int(value)
+            elif key == "light_mode":
+                updated_state["last_recorded_color"] = str(value)
+            elif key == "rev_mode":
+                updated_state["rev_mode"] = bool(value)
+            elif key == "buzzer_status":
+                updated_state["buzzer_status"] = bool(value)
+            elif key in {"mode", "fallback_mode", "idle_sleep", "tds_threshold"}:
+                updated_state[key] = int(value)
         if updated_state:
             self._apply_state_to_controls(updated_state)
         target_ip = result.get("target_ip")
         if isinstance(target_ip, str):
             self.status.showMessage(f"Command sent locally to {target_ip}:{self.client._command_port}", 3500)
+        elif use_cloud:
+            self.status.showMessage("Cloud command accepted", 3500)
+
+    def generate_lock_pin(self) -> None:
+        if not self.selected_device:
+            return
+        device_id = self._selected_device_id()
+        series = str(self.selected_device.get("series", ""))
+        start_time: Optional[int] = None
+        end_time: Optional[int] = None
+        if series == "smart_lock_black":
+            start_time = int(time.time())
+            end_time = start_time + int(self.lock_hours_spin.value()) * 3600
+        result = self._run_action(
+            "Generating guest PIN...",
+            lambda: self.client.get_lock_dynamic_pin(device_id, start_time=start_time, end_time=end_time),
+        )
+        if result is None:
+            return
+        data = result.get("message", {}).get("data", {})
+        if isinstance(data, dict) and data.get("otp"):
+            otp = data.get("otp")
+            start_ts = data.get("validStartTime")
+            end_ts = data.get("validEndTime")
+            self.lock_pin_result.setText(f"PIN: {otp} (valid {start_ts} -> {end_ts})")
+        else:
+            self.lock_pin_result.setText(json.dumps(result.get("message", {})))
 
     def toggle_sleep(self) -> None:
         enabled = not bool(self.current_state.get("sleep_mode", False))
@@ -750,26 +1374,52 @@ class AtombergWindow(QMainWindow):
         enabled = not bool(self.current_state.get("power", False))
         self.send_command({"power": enabled})
 
+    def toggle_reverse(self) -> None:
+        enabled = not bool(self.current_state.get("rev_mode", False))
+        self.send_command({"rev_mode": enabled})
+
+    def toggle_buzzer(self) -> None:
+        enabled = not bool(self.current_state.get("buzzer_status", False))
+        self.send_command({"buzzer_status": enabled})
+
+    def toggle_purifier_idle_sleep(self) -> None:
+        enabled = 0 if int(self.current_state.get("idle_sleep", 0) or 0) else 1
+        self.send_command({"idle_sleep": enabled}, force_cloud=True)
+
     def go_to_selection(self) -> None:
         self.stack.setCurrentWidget(self.selection_page)
-        self.status.showMessage("Choose another fan", 2000)
+        self.status.showMessage("Choose another device", 2000)
 
 
 def build_client() -> AtombergClient:
     env = load_env(Path(__file__).with_name(".env"))
     api_key = env.get("ATOMBERG_API_KEY", "")
     refresh_token = env.get("ATOMBERG_REFRESH_TOKEN", "")
-    base_url = env.get("ATOMBERG_BASE_URL", "https://api.developer.atomberg-iot.com")
+    base_url = env.get("ATOMBERG_BASE_URL", DEFAULT_BASE_URL)
 
     if not api_key or not refresh_token:
-        raise RuntimeError("ATOMBERG_API_KEY and ATOMBERG_REFRESH_TOKEN must be set in .env")
+        raise RuntimeError("ATOMBERG_API_KEY and ATOMBERG_REFRESH_TOKEN must be set in .env or credentials.json")
 
     return AtombergClient(api_key=api_key, refresh_token=refresh_token, base_url=base_url)
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Atomberg fan controller (GUI + CLI)")
+    parser = argparse.ArgumentParser(description="Atomberg device controller (v2 API + local UDP)")
+    parser.add_argument(
+        "--cloud",
+        action="store_true",
+        default=False,
+        help="Send control commands via Atomberg Cloud API instead of local UDP",
+    )
     sub = parser.add_subparsers(dest="cmd")
+
+    cloud_parent = argparse.ArgumentParser(add_help=False)
+    cloud_parent.add_argument(
+        "--cloud",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Send command via Cloud API instead of local UDP",
+    )
 
     sub.add_parser("gui", help="Launch the desktop GUI")
     sub.add_parser("devices", help="List devices in your account")
@@ -777,29 +1427,46 @@ def build_cli_parser() -> argparse.ArgumentParser:
     state = sub.add_parser("state", help="Get state for one device or all")
     state.add_argument("device_id", help="Device ID or 'all'")
 
-    on = sub.add_parser("on", help="Turn fan on")
+    analytics = sub.add_parser("analytics", help="Get usage analytics for one device or all")
+    analytics.add_argument("device_id", help="Device ID or 'all'")
+
+    on = sub.add_parser("on", parents=[cloud_parent], help="Turn fan on")
     on.add_argument("device_id", help="Device ID")
 
-    off = sub.add_parser("off", help="Turn fan off")
+    off = sub.add_parser("off", parents=[cloud_parent], help="Turn fan off")
     off.add_argument("device_id", help="Device ID")
 
-    speed = sub.add_parser("speed", help="Set speed (1-6)")
+    speed = sub.add_parser("speed", parents=[cloud_parent], help="Set speed (1-6)")
     speed.add_argument("device_id", help="Device ID")
     speed.add_argument("value", type=int, choices=[1, 2, 3, 4, 5, 6], help="Speed")
 
-    sleep = sub.add_parser("sleep", help="Enable/disable sleep mode")
+    sleep = sub.add_parser("sleep", parents=[cloud_parent], help="Enable/disable sleep mode")
     sleep.add_argument("device_id", help="Device ID")
     sleep.add_argument("mode", choices=["on", "off"], help="Sleep mode")
 
-    timer = sub.add_parser("timer", help="Set timer: 0(off),1,2,3,4(=6hrs)")
+    timer = sub.add_parser("timer", parents=[cloud_parent], help="Set timer: 0(off),1,2,3,4(=6hrs)")
     timer.add_argument("device_id", help="Device ID")
     timer.add_argument("value", type=int, choices=[0, 1, 2, 3, 4], help="Timer slot")
 
-    led = sub.add_parser("led", help="Set LED on/off")
+    led = sub.add_parser("led", parents=[cloud_parent], help="Set LED on/off")
     led.add_argument("device_id", help="Device ID")
     led.add_argument("mode", choices=["on", "off"], help="LED mode")
 
-    raw = sub.add_parser("raw", help="Send raw command JSON")
+    brightness = sub.add_parser("brightness", parents=[cloud_parent], help="Set fan light brightness (10-100)")
+    brightness.add_argument("device_id", help="Device ID")
+    brightness.add_argument("value", type=int, choices=range(10, 101), metavar="10-100", help="Brightness percentage")
+
+    color = sub.add_parser("color", parents=[cloud_parent], help="Set fan light colour mode")
+    color.add_argument("device_id", help="Device ID")
+    color.add_argument("mode", choices=["warm", "cool", "daylight"], help="Light colour")
+
+    pin = sub.add_parser("pin", help="Generate temporary guest PIN for a smart lock")
+    pin.add_argument("device_id", help="Lock Device ID")
+    pin.add_argument("--start", type=int, default=None, help="Start UTC epoch seconds (Azhero/SL1)")
+    pin.add_argument("--end", type=int, default=None, help="End UTC epoch seconds (Azhero/SL1)")
+    pin.add_argument("--hours", type=int, default=None, help="Validity duration in hours from now (Azhero/SL1)")
+
+    raw = sub.add_parser("raw", parents=[cloud_parent], help="Send raw command JSON")
     raw.add_argument("device_id", help="Device ID")
     raw.add_argument(
         "command_json",
@@ -810,23 +1477,42 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
 
 def run_cli(args: argparse.Namespace, client: AtombergClient) -> int:
-    client.start_udp_listener()
+    use_cloud = bool(getattr(args, "cloud", False))
+
+    def _dispatch(device_id: str, command: Dict[str, Any]) -> Dict[str, Any]:
+        if use_cloud:
+            return client.send_command(device_id, command)
+        return client.send_local_command(device_id, command)
+
     if args.cmd == "devices":
         out = client.list_devices()
     elif args.cmd == "state":
         out = client.get_device_state(args.device_id)
+    elif args.cmd == "analytics":
+        out = client.get_device_analytics(args.device_id)
+    elif args.cmd == "pin":
+        start_time = args.start
+        end_time = args.end
+        if args.hours is not None and start_time is None and end_time is None:
+            start_time = int(time.time())
+            end_time = start_time + args.hours * 3600
+        out = client.get_lock_dynamic_pin(args.device_id, start_time=start_time, end_time=end_time)
     elif args.cmd == "on":
-        out = client.send_local_command(args.device_id, {"power": True})
+        out = _dispatch(args.device_id, {"power": True})
     elif args.cmd == "off":
-        out = client.send_local_command(args.device_id, {"power": False})
+        out = _dispatch(args.device_id, {"power": False})
     elif args.cmd == "speed":
-        out = client.send_local_command(args.device_id, {"speed": args.value})
+        out = _dispatch(args.device_id, {"speed": args.value})
     elif args.cmd == "sleep":
-        out = client.send_local_command(args.device_id, {"sleep": args.mode == "on"})
+        out = _dispatch(args.device_id, {"sleep": args.mode == "on"})
     elif args.cmd == "timer":
-        out = client.send_local_command(args.device_id, {"timer": args.value})
+        out = _dispatch(args.device_id, {"timer": args.value})
     elif args.cmd == "led":
-        out = client.send_local_command(args.device_id, {"led": args.mode == "on"})
+        out = _dispatch(args.device_id, {"led": args.mode == "on"})
+    elif args.cmd == "brightness":
+        out = _dispatch(args.device_id, {"brightness": args.value})
+    elif args.cmd == "color":
+        out = _dispatch(args.device_id, {"light_mode": args.mode})
     elif args.cmd == "raw":
         try:
             command_payload = json.loads(args.command_json)
@@ -834,7 +1520,7 @@ def run_cli(args: argparse.Namespace, client: AtombergClient) -> int:
             raise RuntimeError(f"Invalid JSON for raw command: {exc}") from exc
         if not isinstance(command_payload, dict):
             raise RuntimeError("Raw command JSON must be an object")
-        out = client.send_local_command(args.device_id, command_payload)
+        out = _dispatch(args.device_id, command_payload)
     else:
         raise RuntimeError(f"Unknown command: {args.cmd}")
 
